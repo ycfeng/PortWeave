@@ -96,6 +96,8 @@ interface BackendHandle {
     val failure: TunnelError? get() = null
     /** True while the tunnel is parked in standby; see [TunnelState.Ready.standby]. */
     val standby: StateFlow<Boolean> get() = NotStandby
+    /** Dependency leases pin the remote session even before the child opens its first connection. */
+    fun setDependencyInUse(inUse: Boolean) {}
     suspend fun awaitConnectionLost()
     suspend fun stop()
 }

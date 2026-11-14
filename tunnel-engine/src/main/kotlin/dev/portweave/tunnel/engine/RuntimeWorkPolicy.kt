@@ -21,6 +21,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class RuntimeWorkCounters {
     private val counts = ConcurrentHashMap<String, AtomicLong>()
     fun increment(name: String) { counts.computeIfAbsent(name) { AtomicLong() }.incrementAndGet() }
+    fun add(name: String, value: Long) { counts.computeIfAbsent(name) { AtomicLong() }.addAndGet(value) }
     fun snapshot(): Map<String, Long> = counts.mapValues { it.value.get() }
 }
 
@@ -54,6 +55,12 @@ class RuntimeWorkPolicy(
 
     /** Under [PowerProfile.SAVER], how long an SSH tunnel must sit idle in the background before parking its session. */
     @Volatile var standbyAfterIdleMillis: Long = 5 * 60_000L
+
+    fun allowsStandby(setting: dev.portweave.core.model.StandbyPolicy): Boolean = !visible.value && when (setting) {
+        dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL -> profile.value == PowerProfile.SAVER
+        dev.portweave.core.model.StandbyPolicy.IDLE_STANDBY -> true
+        dev.portweave.core.model.StandbyPolicy.KEEP_CONNECTED -> false
+    }
 
     val mode: RuntimeMode get() = modeOf(visible.value, interactive.value, deviceIdle.value, powerSave.value)
 

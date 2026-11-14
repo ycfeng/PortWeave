@@ -15,6 +15,22 @@ import org.robolectric.RobolectricTestRunner
 
 @RunWith(RobolectricTestRunner::class)
 class RoomConfigRepositoryTransactionTest {
+    @Test fun standbyPoliciesSurviveDatabaseRoundTripsForBothProtocols() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val database = Room.inMemoryDatabaseBuilder(context, PortWeaveDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val repository = RoomConfigRepository(database.tunnelConfigDao())
+            for (kind in TunnelKind.entries) {
+                for (setting in dev.portweave.core.model.StandbyPolicy.entries) {
+                    val value = TunnelConfig.empty(kind, "$kind-$setting", 20_000 + kind.ordinal * 10 + setting.ordinal)
+                        .copy(standbyPolicy = setting)
+                    repository.save(value)
+                    assertEquals(setting, repository.find(value.id)?.standbyPolicy)
+                }
+            }
+        } finally { database.close() }
+    }
+
     @Test
     fun batchImportRollsBackDeletesAndEarlierInsertsWhenLaterInsertFails() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()

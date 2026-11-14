@@ -107,6 +107,7 @@ class TunnelOrchestrator(
                 }
             }
             leases.entries.removeAll { it.value.isEmpty() }
+            refreshDependencyPins()
         }
     }
 
@@ -129,6 +130,7 @@ class TunnelOrchestrator(
             leases.values.forEach { required ->
                 required.removeAll { it is StartLease.Dependent && it.childConfigId in affectedIds }
             }
+            refreshDependencyPins()
             runCatching { graph.resolve(parentId) }.getOrDefault(emptyList()).asReversed()
                 .filter { it.id !in affectedIds }.forEach { stopIfUnleased(it.id) }
         }
@@ -203,6 +205,7 @@ class TunnelOrchestrator(
         val acquired = mutableListOf<LeaseChange>()
         fun acquire(id: UUID, lease: StartLease) {
             if (leases.getOrPut(id, ::mutableSetOf).add(lease)) acquired += LeaseChange(id, lease)
+            refreshDependencyPins()
         }
         suspend fun rollback() {
             acquired.filter { it.lease !is StartLease.Dependent }.forEach { leases[it.configId]?.remove(it.lease) }
@@ -213,6 +216,7 @@ class TunnelOrchestrator(
                 }
             }
             leases.entries.removeAll { it.value.isEmpty() }
+            refreshDependencyPins()
         }
 
         acquire(rootId, rootLease)
@@ -231,6 +235,7 @@ class TunnelOrchestrator(
                                 commandMutex.withLock {
                                     check(nodeStarts[config.id]?.generation == generation && !leases[config.id].isNullOrEmpty())
                                     sessions[config.id] = Session(generation, handle)
+                                    refreshDependencyPins()
                                     nodeStarts.remove(config.id)
                                 }
                                 Result.success(handle)
@@ -279,6 +284,12 @@ class TunnelOrchestrator(
                 is TunnelSpec.Stcp -> spec.copy(endpoint = endpoint)
             },
         )
+    }
+
+    private fun refreshDependencyPins() {
+        sessions.forEach { (id, session) ->
+            session.handle.setDependencyInUse(leases[id].orEmpty().any { it is StartLease.Dependent || it is StartLease.HostKeyDiscovery })
+        }
     }
 
     private suspend fun stopIfUnleased(configId: UUID) {

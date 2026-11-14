@@ -7,6 +7,8 @@ enum class TunnelKind {
     STCP,
 }
 
+enum class StandbyPolicy { FOLLOW_GLOBAL, IDLE_STANDBY, KEEP_CONNECTED }
+
 sealed interface TunnelSpec {
     data class Ssh(
         val endpoint: EndpointSource = EndpointSource.Remote("", 22),
@@ -100,6 +102,7 @@ data class TunnelConfig(
     val localPort: Int,
     val spec: TunnelSpec,
     val autoRecover: Boolean = true,
+    val standbyPolicy: StandbyPolicy = StandbyPolicy.FOLLOW_GLOBAL,
     val favorite: Boolean = false,
     val sortOrder: Long = 0,
     val revision: Long = 1,

@@ -33,6 +33,7 @@ data class TunnelConfigEntity(
     val revision: Long,
     @ColumnInfo(name = "created_at") val createdAt: Long,
     @ColumnInfo(name = "updated_at") val updatedAt: Long,
+    @ColumnInfo(name = "standby_policy", defaultValue = "'FOLLOW_GLOBAL'") val standbyPolicy: String = "FOLLOW_GLOBAL",
 )
 
 @Entity(
@@ -128,6 +129,7 @@ internal fun TunnelConfigRecord.toDomain(): TunnelConfig = TunnelConfig(
         TunnelKind.STCP -> stcp?.toDomain() ?: TunnelSpec.Stcp()
     },
     autoRecover = config.autoRecover,
+    standbyPolicy = dev.portweave.core.model.StandbyPolicy.valueOf(config.standbyPolicy),
     favorite = config.favorite,
     sortOrder = config.sortOrder,
     revision = config.revision,
@@ -179,6 +181,7 @@ internal fun TunnelConfig.toEntity(): TunnelConfigEntity = TunnelConfigEntity(
     localPort = localPort,
     type = kind.name,
     autoRecover = autoRecover,
+    standbyPolicy = standbyPolicy.name,
     favorite = favorite,
     sortOrder = sortOrder,
     revision = revision,

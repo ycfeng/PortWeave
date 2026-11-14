@@ -555,6 +555,11 @@ private fun HeroCard(config: TunnelConfig, snapshot: RuntimeSnapshot) {
             if (config.description.isNotBlank()) {
                 Text(config.description, color = PortWeaveThemeTokens.status.mutedText)
             }
+            Text("空闲会话：" + when (config.standbyPolicy) {
+                dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL -> "跟随全局"
+                dev.portweave.core.model.StandbyPolicy.IDLE_STANDBY -> "空闲待机"
+                dev.portweave.core.model.StandbyPolicy.KEEP_CONNECTED -> "保持会话"
+            }, style = MaterialTheme.typography.bodyMedium)
             if (config.requiresCredentials) {
                 Text(
                     "需要补充凭据后才能启动",

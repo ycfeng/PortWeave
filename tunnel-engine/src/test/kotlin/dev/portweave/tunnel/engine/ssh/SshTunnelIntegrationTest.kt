@@ -49,6 +49,107 @@ import org.junit.Test
 
 class SshTunnelIntegrationTest {
     @Test
+    fun sshStandbyReloadsPrivateKeysAndRetainsHostIdentityVerification() = withHarness { harness ->
+        runBlocking {
+            val config = harness.config(SshAuthMethod.PRIVATE_KEY)
+            val pin = harness.backend.discoverHostKey(config).sha256Fingerprint
+            val policy = RuntimeWorkPolicy().apply { profile.value = PowerProfile.SAVER; standbyAfterIdleMillis = 100L }
+            var loads = 0
+            val handle = SshTunnelBackend(policy).startWithStandby(config) {
+                loads++
+                SshCredentials(privateKey = harness.privateKeyPem(harness.rsaKeyPair), hostFingerprint = pin.toByteArray())
+            }
+            try {
+                withTimeout(5_000L) { handle.standby.first { it } }
+                val payload = "fresh key after standby".toByteArray()
+                assertArrayEquals(payload, roundTrip(handle.localEndpoint.port, payload))
+                assertEquals(2, loads)
+            } finally { handle.stop() }
+        }
+    }
+
+    @Test
+    fun mappingPoliciesAndDependencyPinsControlSshStandby() = withHarness { harness ->
+        runBlocking {
+            val config = harness.config(SshAuthMethod.PASSWORD)
+            val pin = harness.backend.discoverHostKey(config).sha256Fingerprint
+            for ((setting, profile, parks) in listOf(
+                Triple(dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL, PowerProfile.BALANCED, false),
+                Triple(dev.portweave.core.model.StandbyPolicy.IDLE_STANDBY, PowerProfile.BALANCED, true),
+                Triple(dev.portweave.core.model.StandbyPolicy.KEEP_CONNECTED, PowerProfile.SAVER, false),
+            )) {
+                val policy = RuntimeWorkPolicy().apply { this.profile.value = profile; standbyAfterIdleMillis = 100L }
+                val handle = SshTunnelBackend(policy).startWithStandby(config.copy(standbyPolicy = setting)) {
+                    SshCredentials(Password.toByteArray(), hostFingerprint = pin.toByteArray())
+                }
+                try {
+                    handle.setDependencyInUse(true)
+                    delay(300L)
+                    assertTrue(!handle.standby.value)
+                    handle.setDependencyInUse(false)
+                    if (parks) withTimeout(5_000L) { handle.standby.first { it } } else delay(300L)
+                    assertEquals(parks, handle.standby.value)
+                } finally { handle.stop() }
+            }
+        }
+    }
+
+    @Test
+    fun concurrentSshClientsShareOneFreshCredentialLoadAfterStandby() = withHarness { harness ->
+        runBlocking {
+            val config = harness.config(SshAuthMethod.PASSWORD)
+            val pin = harness.backend.discoverHostKey(config).sha256Fingerprint
+            val policy = RuntimeWorkPolicy().apply { profile.value = PowerProfile.SAVER; standbyAfterIdleMillis = 100L }
+            val loads = AtomicInteger()
+            val handle = SshTunnelBackend(policy).startWithStandby(config) {
+                if (loads.incrementAndGet() > 1) delay(200L)
+                SshCredentials(Password.toByteArray(), hostFingerprint = pin.toByteArray())
+            }
+            try {
+                withTimeout(5_000L) { handle.standby.first { it } }
+                val clients = (1..8).map { value -> async(Dispatchers.IO) {
+                    val bytes = ByteArray(4096) { value.toByte() }
+                    assertArrayEquals(bytes, roundTrip(handle.localEndpoint.port, bytes))
+                } }
+                clients.forEach { it.await() }
+                assertEquals(2, loads.get())
+                assertEquals(1L, policy.counters.snapshot()["sshStandbyResumes"])
+            } finally { handle.stop() }
+        }
+    }
+
+    @Test
+    fun stoppingSshDuringCredentialReloadCancelsTheFlightAndDoesNotReopen() = withHarness { harness ->
+        runBlocking {
+            val config = harness.config(SshAuthMethod.PASSWORD)
+            val pin = harness.backend.discoverHostKey(config).sha256Fingerprint
+            val policy = RuntimeWorkPolicy().apply { profile.value = PowerProfile.SAVER; standbyAfterIdleMillis = 100L }
+            val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val cancelled = kotlinx.coroutines.CompletableDeferred<Unit>()
+            var loads = 0
+            val handle = SshTunnelBackend(policy).startWithStandby(config) {
+                if (++loads > 1) {
+                    entered.complete(Unit)
+                    try { kotlinx.coroutines.awaitCancellation() } finally { cancelled.complete(Unit) }
+                }
+                SshCredentials(Password.toByteArray(), hostFingerprint = pin.toByteArray())
+            }
+            try {
+                withTimeout(5_000L) { handle.standby.first { it } }
+                Socket("127.0.0.1", handle.localEndpoint.port).use { client ->
+                    client.getOutputStream().write(1)
+                    withTimeout(5_000L) { entered.await() }
+                    withTimeout(5_000L) { handle.stop() }
+                    withTimeout(5_000L) { cancelled.await() }
+                }
+                withTimeout(5_000L) { while (harness.activeSessionCount() > 0) delay(20L) }
+                assertEquals(0L, policy.counters.snapshot()["sshStandbyResumes"] ?: 0L)
+                ServerSocket(config.localPort, 1, InetAddress.getLoopbackAddress()).use { }
+            } finally { handle.stop() }
+        }
+    }
+
+    @Test
     fun realInboundTrafficSuppressesProbesAndAnIdleOpenClientStillGetsAProbe() = withHarness { harness ->
         runBlocking {
             val base = harness.config(SshAuthMethod.PASSWORD)
@@ -497,6 +598,8 @@ private class SshHarness : AutoCloseable {
         keyPairProvider = SimpleGeneratorHostKeyProvider(tempDirectory.resolve("host-key")).apply {
             algorithm = KeyUtils.RSA_ALGORITHM
             keySize = 3072
+            // Generate the fixture key before the client's timed handshake starts.
+            loadKeys(null).toList()
         }
         passwordAuthenticator = PasswordAuthenticator { username, password, _ ->
             username == "portweave-test" && password == "stage-b-password"

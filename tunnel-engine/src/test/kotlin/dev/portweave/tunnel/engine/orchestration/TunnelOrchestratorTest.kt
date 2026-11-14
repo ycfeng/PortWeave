@@ -20,6 +20,23 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TunnelOrchestratorTest {
+    @Test fun dependencyPinsFollowSharedLeasesAndRollback() = runTest {
+        val parent = node(1)
+        val child = node(2, parent.id)
+        val starter = FakeStarter()
+        val orchestrator = TunnelOrchestrator(this, { listOf(parent, child) }, starter)
+        orchestrator.start(parent.id)
+        assertFalse(starter.handles.getValue(parent.id).dependencyPinned)
+        orchestrator.start(child.id)
+        assertTrue(starter.handles.getValue(parent.id).dependencyPinned)
+        orchestrator.stop(child.id)
+        assertFalse(starter.handles.getValue(parent.id).dependencyPinned)
+        starter.failId = child.id
+        orchestrator.start(child.id)
+        assertFalse(starter.handles.getValue(parent.id).dependencyPinned)
+        orchestrator.stopAll()
+    }
+
     @Test fun cancelledSharedStartKeepsTheOtherRootAndItsParentLease() = runTest {
         val parent = node(1)
         val left = node(2, parent.id)
@@ -217,6 +234,8 @@ private class FakeHandle(
     override val localEndpoint = LocalEndpoint("127.0.0.1", port)
     override val isConnected = true
     var stopped = false
+    var dependencyPinned = false
+    override fun setDependencyInUse(inUse: Boolean) { dependencyPinned = inUse }
     override suspend fun awaitConnectionLost() { loss.await() }
     override suspend fun stop() { stopped = true; stopOrder += id }
 }

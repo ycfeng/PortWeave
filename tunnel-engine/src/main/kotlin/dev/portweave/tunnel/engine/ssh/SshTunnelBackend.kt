@@ -135,7 +135,7 @@ class SshTunnelBackend internal constructor(
     ): BackendHandle {
         val loaded = credentials()
         val handle = try { start(config, loaded) } finally { loaded.close() }
-        handle.enableStandby(credentials)
+        handle.enableStandby(credentials, config.standbyPolicy)
         return handle
     }
 
@@ -305,7 +305,9 @@ class SshBackendHandle internal constructor(
     override val metrics: StateFlow<BackendMetrics> get() = session.metrics
     override val standby: StateFlow<Boolean> get() = session.standbyState
 
-    internal fun enableStandby(credentials: suspend () -> SshCredentials) = session.enableStandby(workPolicy, credentials)
+    internal fun enableStandby(credentials: suspend () -> SshCredentials, setting: dev.portweave.core.model.StandbyPolicy) =
+        session.enableStandby(workPolicy, credentials, setting)
+    override fun setDependencyInUse(inUse: Boolean) = session.setDependencyInUse(inUse)
 
     override suspend fun awaitConnectionLost() {
         val lost = session.connectionLost
@@ -346,7 +348,9 @@ internal interface SshSessionHandle {
     fun enableStandby(
         policy: dev.portweave.tunnel.engine.RuntimeWorkPolicy,
         credentials: suspend () -> SshCredentials,
+        setting: dev.portweave.core.model.StandbyPolicy = dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL,
     ) = Unit
+    fun setDependencyInUse(inUse: Boolean) {}
     fun setHostKeyRepository(repository: HostKeyRepository)
     fun setConfig(key: String, value: String)
     fun setServerAliveInterval(intervalMillis: Int)
@@ -391,6 +395,10 @@ private class JschSessionHandle(
     private val lost = CompletableDeferred<Unit>()
     private val mutableStandby = MutableStateFlow(false)
     private val swapLock = Any()
+    private val lifecycleLock = Any()
+    private val closed = AtomicBoolean(false)
+    private val reopening = java.util.concurrent.atomic.AtomicReference<Live?>()
+    private val dependencyInUse = MutableStateFlow(false)
     @Volatile private var live = Live(jsch.getSession(username, host, port))
 
     // The recorded setup, replayed when a session is reopened after standby. No secrets are kept here.
@@ -453,22 +461,26 @@ private class JschSessionHandle(
     override fun enableStandby(
         policy: dev.portweave.tunnel.engine.RuntimeWorkPolicy,
         credentials: suspend () -> SshCredentials,
+        setting: dev.portweave.core.model.StandbyPolicy,
     ) {
         this.policy = policy
         reopenCredentials = credentials
         scope.launch {
-            combine(policy.profile, policy.visible, metricsTracker.metrics, mutableStandby) { profile, visible, metrics, parked ->
-                profile == PowerProfile.SAVER && !visible && metrics.activeConnections == 0 && !parked
+            combine(policy.profile, policy.visible, metricsTracker.metrics, mutableStandby, dependencyInUse) { _, _, metrics, parked, required ->
+                policy.allowsStandby(setting) && !required && metrics.activeConnections == 0 && !parked
             }.distinctUntilChanged().collectLatest { idle ->
                 if (idle) {
                     delay(policy.standbyAfterIdleMillis)
-                    enterStandby(policy)
+                    enterStandby(policy, setting)
                 }
             }
         }
     }
 
-    private fun enterStandby(policy: dev.portweave.tunnel.engine.RuntimeWorkPolicy) = synchronized(swapLock) {
+    override fun setDependencyInUse(inUse: Boolean) { dependencyInUse.value = inUse }
+
+    private fun enterStandby(policy: dev.portweave.tunnel.engine.RuntimeWorkPolicy, setting: dev.portweave.core.model.StandbyPolicy) = synchronized(swapLock) {
+        if (closed.get() || dependencyInUse.value || !policy.allowsStandby(setting)) return@synchronized
         val current = live
         if (mutableStandby.value || lost.isCompleted || !current.session.isConnected) return@synchronized
         if (metricsTracker.metrics.value.activeConnections != 0) return@synchronized
@@ -482,12 +494,12 @@ private class JschSessionHandle(
 
     /** The session a new client should use; after standby this blocks the client's thread while reconnecting. */
     private fun acquireSession(): Session = synchronized(swapLock) {
-        if (lost.isCompleted) throw java.io.IOException("ssh session lost")
+        if (closed.get() || lost.isCompleted) throw java.io.IOException("ssh session lost")
         if (!mutableStandby.value) return@synchronized live.session.takeIf { it.isConnected }
             ?: throw java.io.IOException("ssh session lost")
         val credentials = reopenCredentials ?: throw java.io.IOException("ssh standby cannot reopen")
         try {
-            kotlinx.coroutines.runBlocking { reopen(credentials) }
+            kotlinx.coroutines.runBlocking(scope.coroutineContext) { reopen(credentials) }
         } catch (failure: Exception) {
             // Let the runner restart the tunnel: its normal start path maps the error and applies retry tiers.
             lost.complete(Unit)
@@ -498,8 +510,13 @@ private class JschSessionHandle(
 
     private suspend fun reopen(credentials: suspend () -> SshCredentials) {
         val next = Live(jsch.getSession(username, host, port))
-        val secrets = credentials()
+        reopening.set(next)
+        var secrets: SshCredentials? = null
+        val startedAt = System.nanoTime()
         try {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            secrets = credentials()
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             hostKeyRepository?.let(next.session::setHostKeyRepository)
             configs.forEach { (key, value) -> next.session.setConfig(key, value) }
             next.session.serverAliveInterval = aliveIntervalMillis
@@ -510,21 +527,31 @@ private class JschSessionHandle(
             }
             next.socketFactory.connectTimeoutMillis = connectTimeoutMillis
             next.session.connect(connectTimeoutMillis)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             (hostKeyRepository as? PinnedSshHostKeyRepository)?.let { pinned ->
                 if (pinned.mismatchObserved || pinned.matchedFingerprint == null) error("ssh_host_key_mismatch")
             }
+            synchronized(lifecycleLock) {
+                check(!closed.get()) { "ssh session stopped" }
+                watchForLoss(next)
+                live = next
+                mutableStandby.value = false
+                startHeartbeat(next)
+            }
+            policy?.counters?.increment("sshStandbyResumes")
+            policy?.counters?.add("sshStandbyResumeMillis", (System.nanoTime() - startedAt) / 1_000_000L)
         } catch (failure: Exception) {
             runCatching { next.session.disconnect() }
             jsch.removeAllIdentity()
             throw failure
         } finally {
-            secrets.close()
+            secrets?.close()
+            reopening.compareAndSet(next, null)
+            if (live !== next || closed.get()) {
+                next.socketFactory.abort()
+                runCatching { next.session.disconnect() }
+            }
         }
-        watchForLoss(next)
-        live = next
-        mutableStandby.value = false
-        startHeartbeat(next)
-        policy?.counters?.increment("sshStandbyResumes")
     }
 
     private fun watchForLoss(target: Live) {
@@ -592,10 +619,18 @@ private class JschSessionHandle(
         return boundPort
     }
     override fun disconnect() {
+        val current = synchronized(lifecycleLock) {
+            if (!closed.compareAndSet(false, true)) return
+            live
+        }
+        lost.complete(Unit)
         scope.cancel()
+        reopening.get()?.let { pending ->
+            pending.socketFactory.abort()
+            runCatching { pending.session.disconnect() }
+        }
         forwarders.toList().forEach(LoopbackForwarder::close)
         forwarders.clear()
-        val current = live
         try {
             current.session.disconnect()
         } finally {
@@ -649,9 +684,19 @@ private class LoopbackForwarder(
                     socket.close()
                     break
                 }
+                if (sockets.size >= MaximumClients) {
+                    socket.close()
+                    continue
+                }
                 sockets += socket
                 metrics.connectionOpened()
-                executor.execute { forward(socket) }
+                try {
+                    executor.execute { forward(socket) }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    runCatching { socket.close() }
+                    sockets.remove(socket)
+                    metrics.connectionClosed()
+                }
             }
         } finally {
             if (running.get()) close()
@@ -709,6 +754,7 @@ private class LoopbackForwarder(
     private companion object {
         const val ChannelConnectTimeoutMillis = 10_000
         const val ListenBacklog = 128
+        const val MaximumClients = 128
         const val StopWaitSeconds = 2L
     }
 }

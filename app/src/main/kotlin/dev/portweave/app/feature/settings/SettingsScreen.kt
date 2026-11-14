@@ -356,7 +356,7 @@ private fun PowerProfile.displayName(): String = when (this) {
 private fun PowerProfile.description(): String = when (this) {
     PowerProfile.REALTIME -> "后台始终按配置的间隔保活，熄屏时也不暂停重连。耗电最高。"
     PowerProfile.BALANCED -> "后台自动拉长保活间隔，多次连不上时暂停重连，等网络变化或打开应用再试。"
-    PowerProfile.SAVER -> "在均衡基础上更早暂停重连；SSH 映射在后台空闲 5 分钟后断开远端会话，有新连接时自动重连，首个连接会稍慢。"
+    PowerProfile.SAVER -> "在均衡基础上更早暂停重连；跟随全局策略的映射在后台无客户端连接 5 分钟后待机，有新连接时恢复。每个映射可单独选择空闲待机或保持会话。"
 }
 
 private fun ThemeMode.displayName(): String = when (this) {

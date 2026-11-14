@@ -18,8 +18,8 @@ class PortWeaveMigrationJvmTest {
     private val context get() = ApplicationProvider.getApplicationContext<android.content.Context>()
 
     @Test
-    fun allPublishedSchemasMigrateToVersionFour() {
-        (1..3).forEach { version ->
+    fun allPublishedSchemasMigrateToLatestAndKeepTheGlobalStandbyDefault() {
+        (1..4).forEach { version ->
             val name = "migration-jvm-$version"
             context.deleteDatabase(name)
             createDatabaseFromExportedSchema(name, version)
@@ -29,9 +29,14 @@ class PortWeaveMigrationJvmTest {
                 .allowMainThreadQueries()
                 .build()
             try {
-                    room.openHelper.writableDatabase.query("SELECT COUNT(*) FROM tunnel_event").use { cursor ->
-                        check(cursor.moveToFirst())
-                    }
+                room.openHelper.writableDatabase.query("SELECT COUNT(*) FROM tunnel_event").use { cursor ->
+                    check(cursor.moveToFirst())
+                }
+                room.openHelper.writableDatabase.query("SELECT name, standby_policy FROM tunnel_config").use { cursor ->
+                    check(cursor.moveToFirst())
+                    check(cursor.getString(0) == "legacy")
+                    check(cursor.getString(1) == "FOLLOW_GLOBAL")
+                }
             } finally {
                 room.close()
             }
@@ -58,6 +63,8 @@ class PortWeaveMigrationJvmTest {
                     }
                 }
                 setup.forEach(db::execSQL)
+                db.execSQL("INSERT INTO tunnel_config (id,name,description,local_port,type,auto_recover,favorite,sort_order,revision,created_at,updated_at) " +
+                    "VALUES ('00000000-0000-0000-0000-000000000001','legacy','',4096,'SSH',1,0,0,1,1,1)")
             }
 
             override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit

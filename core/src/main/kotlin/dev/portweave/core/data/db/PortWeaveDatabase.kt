@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         StcpDetailEntity::class,
         TunnelEventEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 abstract class PortWeaveDatabase : RoomDatabase() {
@@ -26,7 +26,7 @@ abstract class PortWeaveDatabase : RoomDatabase() {
             context.applicationContext,
             PortWeaveDatabase::class.java,
             "portweave.db",
-        ).addMigrations(Migration1To2, Migration2To3, Migration3To4).build()
+        ).addMigrations(*AllMigrations).build()
 
         internal val Migration1To2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -115,6 +115,12 @@ abstract class PortWeaveDatabase : RoomDatabase() {
             }
         }
 
-        internal val AllMigrations: Array<Migration> = arrayOf(Migration1To2, Migration2To3, Migration3To4)
+        internal val Migration4To5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE tunnel_config ADD COLUMN standby_policy TEXT NOT NULL DEFAULT 'FOLLOW_GLOBAL'")
+            }
+        }
+
+        internal val AllMigrations: Array<Migration> = arrayOf(Migration1To2, Migration2To3, Migration3To4, Migration4To5)
     }
 }

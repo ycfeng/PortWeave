@@ -1,7 +1,7 @@
 # PortWeave 系统高耗电提醒优化计划
 
 > 日期：2026-11-14
-> 状态：P1“减少冗余心跳”已实现，主机验证记录见 §5.3；其余工作仍按计划推进，尚未执行真机耗电实验。
+> 状态：P1“减少冗余心跳”和 P1/P2“完善空闲待机”已实现，主机验证记录见 §5.3、§6.3；尚未执行真机耗电实验。
 > 代码基线：`c4862e4`（0.3.0）
 > 输入：《系统管家高耗电判定逻辑分析》及本项目源码；具体设备的分析结果仅作为问题定位参考。
 > 与旧方案的关系：承接 [后台耗电优化方案](PortWeave_后台耗电优化方案.md) 中已经实现的优化，面向 Android 系统高耗电提醒补充归因、剩余工作和验收标准。
@@ -60,7 +60,7 @@
 | STCP yamux 心跳 | `AppContainer` 已注入 `CoordinatedKeepAliveScheduler`，替代固定等待 | 核对运行结果；30 秒常量是默认基值，无需重新接入调度器 |
 | 重连策略 | 已有按档位退避、对齐、失败休眠，以及 STCP 内层 reconnect gate | 回归验证，重点查重复恢复和休眠唤醒 |
 | 指标发布 | SSH 后台字节指标没有周期发布计时器 | 保留；通信感知直接读取底层活动状态 |
-| 空闲待机 | `SAVER` 下 SSH 无活动连接 5 分钟后停放远端会话 | 完善配置粒度；STCP 尚缺同等能力 |
+| 空闲待机 | SSH/STCP 支持按配置或跟随全局策略，后台无客户端连接 5 分钟后停放远端 | 已补齐配置、依赖占用保护和 STCP 按需恢复 |
 | 通知更新 | 状态流驱动，熄屏过滤，后台实际更新后最多等待 10 秒 | 列为低优先级完善项 |
 
 ### 2.3 通知的 10 秒等待不是周期刷新循环
@@ -77,8 +77,8 @@
 |---|---|---|---|---|
 | 1 | P0 | 建立基线、补充分时诊断 | 1 天 | 能对应到一次熄屏窗口的联网原因、应用计数、系统记录及提醒设置 |
 | 2 | P1 | SSH/STCP 通信感知心跳与安全学习（已实现，真机待验） | 2–3 天 | 有通信时减少额外心跳，静默失联仍在约定时限内发现 |
-| 3 | P1 | 完善 SSH 待机与配置策略 | 1–2 天 | 明确用户选择，待机后没有远端心跳，首个连接和依赖链可恢复 |
-| 4 | P2 | STCP 按需待机 | 3–5 天 | 保留本地监听，控制连接可停放、可按需恢复，协议互通通过 |
+| 3 | P1 | 完善 SSH 待机与配置策略（已实现，真机待验） | 1–2 天 | 明确用户选择，待机后没有远端心跳，首个连接和依赖链可恢复 |
+| 4 | P2 | STCP 按需待机（已实现，真机待验） | 3–5 天 | 保留本地监听，控制连接可停放、可按需恢复，协议互通通过 |
 | 5 | P2 | 系统设置引导、通知分支及文档 | 0.5–1 天 | 提示准确，系统设置效果有真机证据，通知行为一致 |
 
 先交付步骤 1–3 并完成短时与过夜回归；STCP 待机作为独立增量交付。每一步可独立停用新策略，避免把问题定位与较大的生命周期改造绑定。
@@ -169,17 +169,31 @@ adb logcat -d -v threadtime
 
 这一步比无限拉长心跳更直接：符合条件的隧道待机后，本应用不再维持该远端会话的周期探测。
 
-### 6.2 为 STCP 增加同等的按需生命周期
+### 6.2 STCP 按需生命周期的实现方式
 
-修改范围：`KotlinFrpcStcpVisitorClient.kt`、`FrpControlClient.kt`、visitor 本地监听/会话管理、`FrpcStcpBackend.kt`。
+修改范围：新增 `StandbyStcpHandle.kt`，接入 `FrpcStcpBackend.kt`、`SshRuntimeRunner.kt` 和配置/依赖管理。
 
-- 把本地 listener 的生命周期与远端 control/yamux 生命周期分开。待机保留本地端口，暂停控制连接的保活与自动重连。
-- 按控制会话内所有 visitor 的业务活动做引用计数；任一 visitor 仍在使用远端时，不停放共享连接。
-- 第一个本地 accept 触发控制连接恢复、登录及 visitor 恢复；同一控制会话只允许一个恢复过程，设等待超时与并发上限，禁止无限缓存业务数据。
-- 区分 `Ready(Standby)`、恢复中和失败；本地监听就绪与远端可用状态分别处理，避免健康检查把主动待机误判为断线并反复重启。
-- 新连接、停止、网络切换和远端恢复同时发生时，按代次隔离结果；停放后不遗留旧 yamux ping 或 reconnect job。
+- 引擎保持用户访问的固定 loopback listener，现有 visitor 库在私有 loopback 端口上提供远端连接。每个映射独占一个 visitor/control 会话，所有本地客户端（含等待恢复的连接）共同引用该会话。
+- 待机时完整停止原 visitor/control 会话，等待清理完成，再发布 `Ready(Standby)`；固定端口继续监听，此时没有该远端会话的心跳或重连计时器。
+- 第一个 accept 在互斥的恢复过程里重新读取凭据、登录、建立 visitor；并发连接等待同一次恢复。STCP 同时接受最多 32 个客户端，SSH 上限 128，均包括等待恢复的连接。业务仅使用固定大小转发缓冲，不无限缓存首包。
+- STCP 整轮恢复期限为配置的连接超时加 2 秒；恢复失败关闭等待连接，并通过既有错误与退避策略处理。私有端口的保留/绑定竞争只在端口占用错误时最多重试 3 次。
+- 本地监听就绪、远端恢复中和主动待机分别表示，计划内停放/恢复不改变供依赖恢复使用的传输 epoch。待机时网络切换不触发拨号；下一次新连接使用当前网络。
+- 停止会先关闭固定 listener 与客户端，再取消恢复并清理远端。旧会话事件只影响自己的 handle，不会把主动停放误判为需要持续重启。
 
-这部分涉及库内生命周期，单独交付并验证固定版本 frp 互通。若该阶段尚未完成，省电模式说明必须明确 STCP 仍维持控制连接。
+这个实现将固定监听放在应用引擎层，复用现有库的有界停止和重建能力；库单独使用时的多 visitor 会话 API 行为保持原有契约。启用待机能力的 STCP 映射在活动期间增加一跳本地 TCP 转发，其吞吐、CPU 和实际耗电需要纳入真机验证。显式选择“保持会话”的 STCP 映射直接使用原后端。
+
+### 6.3 空闲待机实现与主机验证记录（2026-11-14）
+
+- 新增每映射 `StandbyPolicy`：`FOLLOW_GLOBAL / IDLE_STANDBY / KEEP_CONNECTED`，编辑页可选择，详情页展示。Room 升级到版本 5，旧行默认 `FOLLOW_GLOBAL`；配置导入缺少该字段时也使用该默认值，导出保留选择。
+- 数据库升级后，策略回退通过选择“保持会话”或发布仍兼容版本 5 数据库的修复版本完成。版本 4 数据库的旧 APK 没有降级迁移，不能直接替换当前 APK 来读取已升级的数据；需要降级旧 APK 时先导出配置，再按导入流程恢复。
+- `FOLLOW_GLOBAL` 在全局 `SAVER` 下启用；`IDLE_STANDBY` 在任意全局档位下允许后台空闲待机；`KEEP_CONNECTED` 禁止自动停放。均以没有客户端连接为前提，打开的静默长连接保持连接。已停放的会话按新连接恢复，不因打开界面或切换档位自动拨号。
+- 编排器在子映射启动前固定父会话的依赖占用，停止、回滚和共享租约释放时重新计算，防止父会话在子映射使用期间待机。
+- SSH 恢复重新读取并清理凭据；停止会取消凭据读取、关闭正在建立的 socket，并阻止恢复结果重新发布到已停止的映射。并发首连接共享一轮恢复，保留原有主机身份校验。
+- 新增 STCP 待机进入、恢复成功、恢复失败及累计恢复耗时计数；SSH 也记录累计恢复耗时。累计耗时除以次数是平均值，P95 使用独立实验的每轮采样计算。
+- 定向测试覆盖策略覆盖、活动连接阻止待机、依赖保护与回滚、并发恢复、私钥重载、停止期间取消、恢复超时、停止释放端口、TCP 半关闭、停放清理失败、配置导入导出及数据库旧版本迁移。
+- 增加独立验证命令 `:tunnel-engine:stcpStandbyInteropTest --no-parallel --max-workers=1`，先运行固定版本 frp 互通套件，再用官方 frps/frpc 验证待机。最终主机实验完成 20 次恢复，P95 为 32 ms，8 个并发首连接共用一次恢复，活动长连接未被停放。该测试在普通单元测试任务中明确跳过，由专用任务单独执行。
+- 最终主机验证通过：`releaseQualityCheck :tunnel-engine:stcpStandbyInteropTest --no-parallel --max-workers=1`。普通主机任务 569 项通过，专用待机互通任务 1 项通过（该项在普通任务中按设计跳过），合计 570 项。数据库版本 1–4 含已有记录的迁移、两种协议的策略持久化、导入导出均通过；额外执行 `:core:assembleDebugAndroidTest`，数据库设备测试包编译通过，设备上执行仍待验。
+- 后续真机验证关注实际 NAT、切网、SSE/IDE 长连接、STCP 本地转发成本及过夜耗电。本机恢复耗时不能作为所有设备、网络的保证。
 
 ## 7. P2：系统引导、服务端与通知完善
 
@@ -243,7 +257,7 @@ adb logcat -d -v threadtime
 - 交付 A：基线报告、窗口诊断、通信感知心跳；现有策略可作为回退路径。
 - 交付 B：SSH 每配置待机及迁移；撤回新策略时恢复原全局档位行为，配置数据仍可读取。
 - 交付 C：STCP 按需待机；默认先对明确选择待机的配置启用，通过互通和过夜观察再扩大使用。
-- 回退触发：心跳超时/重连明显增加、已有长连接被停放、首次连接超时、待机循环恢复，或关键测试失败。默认配置和用户数据保持兼容，避免回退需要重装。
+- 回退触发：心跳超时/重连明显增加、已有长连接被停放、首次连接超时、待机循环恢复，或关键测试失败。优先回退运行策略并保留版本 5 数据库兼容性；旧 APK 降级的数据限制见 §6.3。
 - 每次交付附版本/提交号、参数、服务器版本、测试矩阵、原始诊断、系统耗电与提醒证据及已知限制。预计开发与定向回归约 8–12 个工作日，过夜测试并行安排。
 
 ## 10. 主要代码入口
@@ -254,6 +268,7 @@ adb logcat -d -v threadtime
 | SSH 心跳与活动观测 | [SshHeartbeat.kt](../tunnel-engine/src/main/kotlin/dev/portweave/tunnel/engine/ssh/SshHeartbeat.kt)、[DisconnectAwareSocketFactory.kt](../tunnel-engine/src/main/kotlin/dev/portweave/tunnel/engine/ssh/DisconnectAwareSocketFactory.kt) |
 | SSH 生命周期与后台指标 | [SshTunnelBackend.kt](../tunnel-engine/src/main/kotlin/dev/portweave/tunnel/engine/ssh/SshTunnelBackend.kt)、[SshMetricsTracker.kt](../tunnel-engine/src/main/kotlin/dev/portweave/tunnel/engine/ssh/SshMetricsTracker.kt) |
 | STCP 调度注入 | [AppContainer.kt](../app/src/main/kotlin/dev/portweave/app/AppContainer.kt)、[FrpcStcpBackend.kt](../tunnel-engine/src/main/kotlin/dev/portweave/tunnel/engine/stcp/FrpcStcpBackend.kt) |
+| STCP 固定入口与按需待机 | [StandbyStcpHandle.kt](../tunnel-engine/src/main/kotlin/dev/portweave/tunnel/engine/stcp/StandbyStcpHandle.kt) |
 | yamux 心跳 | [YamuxClientSession.kt](../frpc-stcp-visitor/src/main/java/io/github/ycfeng/ocdeck/frpcstcpvisitor/internal/yamux/YamuxClientSession.kt)、[YamuxTransportAdapter.kt](../frpc-stcp-visitor/src/main/java/io/github/ycfeng/ocdeck/frpcstcpvisitor/internal/transport/YamuxTransportAdapter.kt) |
 | STCP 控制与 visitor 生命周期 | [KotlinFrpcStcpVisitorClient.kt](../frpc-stcp-visitor/src/main/java/io/github/ycfeng/ocdeck/frpcstcpvisitor/KotlinFrpcStcpVisitorClient.kt)、[FrpControlClient.kt](../frpc-stcp-visitor/src/main/java/io/github/ycfeng/ocdeck/frpcstcpvisitor/internal/control/FrpControlClient.kt) |
 | 通知、供电状态、恢复 | [TunnelForegroundService.kt](../app/src/main/kotlin/dev/portweave/app/service/TunnelForegroundService.kt)、[RuntimePowerMonitor.kt](../app/src/main/kotlin/dev/portweave/app/service/RuntimePowerMonitor.kt)、[SshRuntimeRunner.kt](../app/src/main/kotlin/dev/portweave/app/service/SshRuntimeRunner.kt) |

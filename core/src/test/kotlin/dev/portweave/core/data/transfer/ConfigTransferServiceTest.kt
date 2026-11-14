@@ -23,6 +23,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConfigTransferServiceTest {
+    @Test fun standbyPoliciesRoundTripAndOldPackagesFollowGlobal() = runTest {
+        val transfer = ConfigTransferService(FakeRepository())
+        dev.portweave.core.model.StandbyPolicy.entries.forEach { setting ->
+            val exported = transfer.export(listOf(config("idle").copy(standbyPolicy = setting)))
+            val preview = transfer.preview(exported, ImportConflictStrategy.CREATE_COPY)
+            assertEquals(setting, preview.configs.single().standbyPolicy)
+            val root = kotlinx.serialization.json.Json.parseToJsonElement(exported) as kotlinx.serialization.json.JsonObject
+            val items = root.getValue("configs") as kotlinx.serialization.json.JsonArray
+            val legacy = kotlinx.serialization.json.JsonObject(root + ("configs" to kotlinx.serialization.json.JsonArray(
+                items.map { kotlinx.serialization.json.JsonObject((it as kotlinx.serialization.json.JsonObject) - "standbyPolicy") },
+            )))
+            assertEquals(dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL,
+                transfer.preview(legacy.toString(), ImportConflictStrategy.CREATE_COPY).configs.single().standbyPolicy)
+        }
+    }
+
     @Test
     fun exportOmitsEveryCredentialReferenceAndDeclaresNoSecrets() {
         val refs = List(4) { CredentialRef(UUID.randomUUID()) }

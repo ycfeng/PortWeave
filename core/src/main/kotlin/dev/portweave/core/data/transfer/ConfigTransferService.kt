@@ -210,6 +210,7 @@ private fun TunnelConfig.toJson(privacyMode: Boolean, credentials: JsonObject?):
     put("localPort", localPort)
     put("kind", kind.name)
     put("autoRecover", autoRecover)
+    put("standbyPolicy", standbyPolicy.name)
     put("favorite", favorite)
     put("sortOrder", sortOrder)
     put("spec", when (val value = spec) {
@@ -299,6 +300,9 @@ private fun parseConfig(value: JsonObject): TunnelConfig {
             )
         },
         autoRecover = value.requiredBoolean("autoRecover"),
+        standbyPolicy = value.optionalString("standbyPolicy")?.let {
+            enumValueOf<dev.portweave.core.model.StandbyPolicy>(it)
+        } ?: dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL,
         favorite = value.requiredBoolean("favorite"),
         sortOrder = value["sortOrder"]?.jsonPrimitive?.long ?: 0L,
         createdAtEpochMillis = now,

@@ -260,6 +260,21 @@ fun ConfigEditorScreen(
             }
 
             EditorSection(title = "运行策略") {
+                Text("空闲会话", style = MaterialTheme.typography.bodyLarge)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    dev.portweave.core.model.StandbyPolicy.entries.forEach { policy ->
+                        FilterChip(
+                            selected = state.standbyPolicy == policy,
+                            onClick = { viewModel.setStandbyPolicy(policy) },
+                            label = { Text(when (policy) {
+                                dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL -> "跟随全局"
+                                dev.portweave.core.model.StandbyPolicy.IDLE_STANDBY -> "空闲待机"
+                                dev.portweave.core.model.StandbyPolicy.KEEP_CONNECTED -> "保持会话"
+                            }) },
+                        )
+                    }
+                }
+                Text("后台无客户端连接 5 分钟后可断开远端，本地端口保持监听；首次连接需要恢复会话。跟随全局时仅省电档启用。")
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,

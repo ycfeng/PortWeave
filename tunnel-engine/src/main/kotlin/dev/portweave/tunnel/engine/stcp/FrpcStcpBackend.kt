@@ -66,6 +66,22 @@ class FrpcStcpBackend(
     private val statePollMillis: Long = 500L,
     private val workPolicy: RuntimeWorkPolicy = RuntimeWorkPolicy(),
 ) {
+    suspend fun startWithStandby(config: TunnelConfig, credentials: suspend () -> StcpCredentials): BackendHandle {
+        val spec = config.spec as? TunnelSpec.Stcp ?: throw StcpBackendException(configError("stcp_config_required"))
+        val endpoint = spec.endpoint as? EndpointSource.Remote ?: throw StcpBackendException(configError("stcp_dependency_not_resolved"))
+        validate(config, spec, endpoint)
+        suspend fun open(value: TunnelConfig): BackendHandle {
+            val loaded = credentials()
+            return try { start(value, loaded) } finally { loaded.close() }
+        }
+        if (config.standbyPolicy == dev.portweave.core.model.StandbyPolicy.KEEP_CONNECTED) return open(config)
+        return try {
+            StandbyStcpHandle.start(config, workPolicy) { port -> open(config.copy(localPort = port)) }
+        } catch (failure: java.net.BindException) {
+            throw StcpBackendException(TunnelError(TunnelErrorCode.PORT_IN_USE, false, "stcp_local_port_unavailable"), failure)
+        }
+    }
+
     suspend fun start(config: TunnelConfig, credentials: StcpCredentials): BackendHandle {
         val stcp = config.spec as? TunnelSpec.Stcp
             ?: throw StcpBackendException(configError("stcp_config_required"))
@@ -128,8 +144,9 @@ class FrpcStcpBackend(
                 handshakeLatencyMillis = (System.nanoTime() - startedAtNanos) / 1_000_000L,
             )
         } catch (cancelled: CancellationException) {
-            sessionId?.let { runCatching { client.stopSession(it) } }
-            closeClient(client)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                try { sessionId?.let { runCatching { client.stopSession(it) } } } finally { closeClient(client) }
+            }
             throw cancelled
         } catch (failure: StcpBackendException) {
             sessionId?.let { runCatching { client.stopSession(it) } }

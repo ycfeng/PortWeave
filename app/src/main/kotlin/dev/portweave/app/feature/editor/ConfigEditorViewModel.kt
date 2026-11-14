@@ -46,6 +46,7 @@ data class ConfigEditorState(
     val localPort: String = "",
     val kind: TunnelKind = TunnelKind.SSH,
     val autoRecover: Boolean = true,
+    val standbyPolicy: dev.portweave.core.model.StandbyPolicy = dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL,
     val dependencyConfigId: UUID? = null,
     val dependencyOptions: List<DependencyOption> = emptyList(),
     val dependencyChainPreview: List<String> = emptyList(),
@@ -135,6 +136,7 @@ class ConfigEditorViewModel(
     fun setLocalPort(value: String) = numeric(value, 5) { copy(localPort = it, error = null) }
     fun setKind(value: TunnelKind) = update { copy(kind = value, error = null) }
     fun setAutoRecover(value: Boolean) = update { copy(autoRecover = value) }
+    fun setStandbyPolicy(value: dev.portweave.core.model.StandbyPolicy) = update { copy(standbyPolicy = value) }
     fun setDependency(configId: UUID?) {
         refreshDependencyUi(configId)
         update { copy(error = null) }
@@ -334,6 +336,7 @@ class ConfigEditorViewModel(
                         localPort = port,
                         spec = spec,
                         autoRecover = snapshot.autoRecover,
+                        standbyPolicy = snapshot.standbyPolicy,
                     ),
                 )
                 deleteReplacedRefs(oldSsh?.credentials, (spec as? TunnelSpec.Ssh)?.credentials)
@@ -538,6 +541,7 @@ private fun TunnelConfig.toEditorState(): ConfigEditorState {
         localPort = localPort.toString(),
         kind = kind,
         autoRecover = autoRecover,
+        standbyPolicy = standbyPolicy,
         dependencyConfigId = dependencyConfigId,
         sshHost = remote?.host.orEmpty(),
         sshPort = remote?.port?.toString() ?: "22",

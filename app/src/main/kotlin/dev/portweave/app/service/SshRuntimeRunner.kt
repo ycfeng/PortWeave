@@ -365,17 +365,15 @@ class SshRuntimeRunner(
             val implementation = stcpBackend ?: throw StcpBackendException(
                 TunnelError(TunnelErrorCode.CONFIG_INVALID, false, "stcp_backend_unavailable"),
             )
-            val token = spec.tokenRef?.let { credentialStore.read(it) }
-            val credentials = try {
-                StcpCredentials(
-                    token,
-                    credentialStore.read(spec.secretKeyRef ?: throw CredentialUnavailableException()),
-                )
-            } catch (failure: Exception) {
-                token?.fill(0)
-                throw failure
+            implementation.startWithStandby(config) {
+                val token = spec.tokenRef?.let { credentialStore.read(it) }
+                try {
+                    StcpCredentials(token, credentialStore.read(spec.secretKeyRef ?: throw CredentialUnavailableException()))
+                } catch (failure: Exception) {
+                    token?.fill(0)
+                    throw failure
+                }
             }
-            try { implementation.start(config, credentials) } finally { credentials.close() }
         }
     }
 
@@ -442,7 +440,7 @@ class SshRuntimeRunner(
                             stateStore.updateIfGeneration(configId, generation, TunnelState.Reconnecting(1, null))
                         } else {
                             if (stateStore.states.value[configId] !is TunnelState.Ready) {
-                                stateStore.updateIfGeneration(configId, generation, TunnelState.Ready(nowMillis()))
+                                stateStore.updateIfGeneration(configId, generation, TunnelState.Ready(nowMillis(), handle.standby.value))
                             }
                             if (lastEpoch != null && lastEpoch != status.epoch) {
                                 workCounters.increment("stcpTransportRecoveries")
