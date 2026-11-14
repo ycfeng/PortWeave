@@ -69,8 +69,18 @@ fun interface FrpcReconnectGate {
  * An unanswered ping still closes the transport exactly as before.
  */
 interface FrpcKeepAliveScheduler {
+    /** Each physical connection needs independent activity and pending-result state. */
+    fun forTransport(): FrpcKeepAliveScheduler = this
+
+    /** Successful, nonempty socket I/O; writes alone never prove peer liveness. Callbacks must not block. */
+    fun onReceived() {}
+    fun onSent() {}
+
     /** Suspends until the next keepalive ping is due; [defaultIntervalMillis] is the built-in interval. */
     suspend fun awaitNextKeepAlive(defaultIntervalMillis: Long)
+
+    /** Called once the keepalive frame has been written, before waiting for its acknowledgement. */
+    fun onKeepAliveSent() {}
 
     /** Reports whether the ping sent after the last wait was answered in time. */
     fun onKeepAliveResult(answered: Boolean) {}

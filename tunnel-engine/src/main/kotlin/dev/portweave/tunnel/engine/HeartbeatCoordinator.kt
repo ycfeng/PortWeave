@@ -1,81 +1,159 @@
 package dev.portweave.tunnel.engine
 
 import dev.portweave.core.data.settings.PowerProfile
-import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
-/**
- * Decides when every tunnel sends its keepalive.
- *
- * - While the UI is visible, or under [PowerProfile.REALTIME], a tunnel keeps its configured interval.
- * - Otherwise the interval climbs a ladder (60s up to 4min) per network: a level is promoted after a few answered
- *   idle keepalives, and an unanswered idle keepalive means a NAT or firewall forgot the mapping sooner, so that level
- *   becomes the network's ceiling minus one. Too long an interval costs a full reconnect, so it is learned, not guessed.
- * - Beats land on a shared wall-clock grid, so several tunnels (SSH and STCP alike) wake the radio once per interval.
- */
+/** Shares conservative network learning while each physical connection owns its activity and pending probe. */
 class HeartbeatCoordinator internal constructor(
     private val policy: RuntimeWorkPolicy,
-    private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
-    private class Memory(var level: Int, var ceiling: Int = Ladder.lastIndex, var successes: Int = 0)
+    private class Memory(
+        var level: Int,
+        var ceiling: Int = Ladder.lastIndex,
+        var successes: Int = 0,
+        var version: Long = 0,
+        var nextSampleAtMillis: Long = Long.MIN_VALUE,
+    )
+
+    internal data class Context(
+        val network: Long?,
+        val generation: Long,
+        val profile: PowerProfile,
+        val visible: Boolean,
+    ) {
+        val adaptive: Boolean get() = profile != PowerProfile.REALTIME && !visible
+    }
+
+    class Probe internal constructor(
+        internal val context: Context,
+        internal val version: Long,
+        internal val level: Int,
+        internal val sentAtMillis: Long,
+        internal val quiet: Boolean,
+    )
 
     private val memories = object : LinkedHashMap<Long?, Memory>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long?, Memory>?) = size > MaximumNetworks
     }
 
-    /** The interval a tunnel configured with [configuredMillis] should use right now. */
-    fun intervalMillis(configuredMillis: Long): Long {
-        if (!adaptive()) return configuredMillis
-        return maxOf(configuredMillis, Ladder[synchronized(this) { memory().level }])
+    fun intervalMillis(configuredMillis: Long): Long = synchronized(this) {
+        require(configuredMillis > 0)
+        val context = context()
+        if (context.adaptive) maxOf(configuredMillis, Ladder[memory(context).level]) else configuredMillis
     }
 
-    /**
-     * Suspends until the next beat on the shared grid for [intervalMillis]. Returns early when the UI becomes visible,
-     * so a returning user gets a prompt liveness check instead of waiting out a long background interval.
-     */
-    suspend fun awaitBeat(intervalMillis: Long) {
-        val wait = intervalMillis - Math.floorMod(nowMillis(), intervalMillis)
-        withTimeoutOrNull(wait) { policy.visible.drop(1).first { it } }
-    }
+    fun newConnection(onTrafficSkipped: () -> Unit = {}): Connection = Connection(onTrafficSkipped)
 
-    /**
-     * Feeds back whether a keepalive sent after [intervalMillis] of idleness was answered. Only background idle beats
-     * teach anything about how long the network keeps a quiet connection alive.
-     */
-    fun onKeepAliveResult(answered: Boolean, intervalMillis: Long) {
-        if (!adaptive()) return
-        synchronized(this) {
-            val memory = memory()
-            val level = Ladder.indexOfLast { it <= intervalMillis }
-            if (answered) {
-                if (level < memory.level) return
-                memory.successes += 1
-                if (memory.successes >= promoteAfter() && memory.level < memory.ceiling) {
-                    memory.level += 1
-                    memory.successes = 0
-                    policy.counters.increment("heartbeatPromotions")
+    /** Only successful inbound reads postpone liveness checks; outbound traffic only disqualifies idle learning. */
+    inner class Connection internal constructor(private val onTrafficSkipped: () -> Unit) {
+        private var receivedAtMillis = nowMillis()
+        private var sentAtMillis = receivedAtMillis
+        private var learningContext = context()
+        private var contextSinceMillis = receivedAtMillis
+        private var pending: Probe? = null
+
+        @Synchronized fun onReceived() { receivedAtMillis = nowMillis() }
+        @Synchronized fun onSent() { sentAtMillis = nowMillis() }
+
+        /**
+         * Rechecks activity at the silence deadline rather than creating per-packet timers. Policy changes recompute
+         * the deadline. Alignment adds at most [AlignmentMillis] and never sends early. A late coroutine sends one
+         * probe without catching up missed beats, and its result does not teach from a device-sleep delay.
+         */
+        suspend fun awaitProbe(configuredMillis: Long, onInterval: (Long) -> Unit = {}): Probe {
+            while (true) {
+                val context = context()
+                synchronized(this) {
+                    if (learningContext != context) {
+                        learningContext = context
+                        contextSinceMillis = nowMillis()
+                    }
                 }
-            } else {
-                memory.ceiling = (level - 1).coerceAtLeast(0)
-                memory.level = minOf(memory.level, memory.ceiling)
-                memory.successes = 0
-                policy.counters.increment("heartbeatDemotions")
+                val interval = intervalMillis(configuredMillis)
+                onInterval(interval)
+                val received = synchronized(this) { receivedAtMillis }
+                val deadline = align(received + interval)
+                val wait = deadline - nowMillis()
+                if (wait > 0) {
+                    withTimeoutOrNull(wait) {
+                        combine(policy.visible, policy.profile, policy.networkKey, policy.networkChanges) { _, _, _, _ ->
+                            context()
+                        }.first { it != context }
+                    }
+                    if (synchronized(this) { receivedAtMillis != received }) onTrafficSkipped()
+                    continue
+                }
+                if (context != context()) continue
+                val probe = synchronized(this@HeartbeatCoordinator) {
+                    val memory = memory(context)
+                    synchronized(this) activity@{
+                        // A reader may have made progress after the deadline was calculated.
+                        if (receivedAtMillis != received) return@activity null
+                        val now = nowMillis()
+                        Probe(
+                            context = context,
+                            version = memory.version,
+                            level = memory.level,
+                            sentAtMillis = now,
+                            quiet = now - maxOf(receivedAtMillis, sentAtMillis, contextSinceMillis) >= interval &&
+                                now - deadline <= MaximumLearningDelayMillis,
+                        ).also { pending = it }
+                    }
+                }
+                if (probe != null) return probe
             }
+        }
+
+        fun onResult(probe: Probe, answered: Boolean) {
+            synchronized(this) {
+                if (pending !== probe) return
+                pending = null
+            }
+            learn(probe, answered)
         }
     }
 
-    private fun adaptive() = policy.profile.value != PowerProfile.REALTIME && policy.mode != RuntimeMode.VISIBLE
-
-    private fun memory(): Memory = memories.getOrPut(policy.networkKey.value) {
-        Memory(level = if (policy.profile.value == PowerProfile.SAVER) 1 else 0)
+    @Synchronized private fun learn(probe: Probe, answered: Boolean) {
+        if (!probe.quiet || !probe.context.adaptive || probe.context != context()) return
+        val memory = memory(probe.context)
+        if (answered) {
+            if (probe.version != memory.version || probe.level != memory.level) return
+            // Several tunnels answering in one round count as one sample, rather than promoting each other.
+            if (probe.sentAtMillis < memory.nextSampleAtMillis) return
+            memory.nextSampleAtMillis = probe.sentAtMillis + Ladder[memory.level]
+            memory.successes += 1
+            val promoteAfter = if (probe.context.profile == PowerProfile.SAVER) 2 else 4
+            if (memory.successes >= promoteAfter && memory.level < memory.ceiling) {
+                memory.level += 1
+                memory.successes = 0
+                memory.version += 1
+                policy.counters.increment("heartbeatPromotions")
+            }
+        } else {
+            // A slower failed probe from this network still constrains a promotion won by another connection.
+            memory.ceiling = minOf(memory.ceiling, (probe.level - 1).coerceAtLeast(0))
+            memory.level = minOf(memory.level, memory.ceiling)
+            memory.successes = 0
+            memory.version += 1
+            policy.counters.increment("heartbeatDemotions")
+        }
     }
 
-    private fun promoteAfter() = if (policy.profile.value == PowerProfile.SAVER) 2 else 4
+    private fun context() = Context(policy.networkKey.value, policy.networkChanges.value, policy.profile.value, policy.visible.value)
+
+    private fun memory(context: Context): Memory = memories.getOrPut(context.network) {
+        Memory(level = if (context.profile == PowerProfile.SAVER) 1 else 0)
+    }
+
+    private fun align(deadlineMillis: Long): Long = deadlineMillis + Math.floorMod(-deadlineMillis, AlignmentMillis)
 
     companion object {
-        /** Background keepalive intervals; NATs commonly forget idle TCP mappings after 2-5 minutes. */
         val Ladder = longArrayOf(60_000L, 90_000L, 120_000L, 180_000L, 240_000L)
+        const val AlignmentMillis = 1_000L
+        private const val MaximumLearningDelayMillis = 5_000L
         private const val MaximumNetworks = 8
     }
 }

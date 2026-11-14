@@ -38,7 +38,10 @@ class AppContainer(application: Application) {
     val settingsStore: SettingsStore = DataStoreSettingsStore(application)
     val desiredRuntimeStore: DesiredRuntimeStore = DataStoreDesiredRuntimeStore(application)
     val runtimeStateStore = RuntimeStateStore()
-    val workPolicy = dev.portweave.tunnel.engine.RuntimeWorkPolicy(runtimeStateStore.workCounters)
+    val workPolicy = dev.portweave.tunnel.engine.RuntimeWorkPolicy(
+        runtimeStateStore.workCounters,
+        android.os.SystemClock::elapsedRealtime,
+    )
     val sshTunnelBackend = SshTunnelBackend(workPolicy)
     val stcpBackend = FrpcStcpBackend(
         clientFactory = {

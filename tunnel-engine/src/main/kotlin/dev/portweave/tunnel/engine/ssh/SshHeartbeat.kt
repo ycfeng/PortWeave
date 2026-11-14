@@ -2,13 +2,13 @@ package dev.portweave.tunnel.engine.ssh
 
 import dev.portweave.tunnel.engine.HeartbeatCoordinator
 import dev.portweave.tunnel.engine.RuntimeWorkCounters
+import kotlinx.coroutines.CancellationException
 
 /** What [SshHeartbeat] needs from a live SSH session. */
 internal interface SshKeepAliveTransport {
     val isConnected: Boolean
-    /** True when no forwarded client connection is open, so a keepalive is the only traffic. */
-    val idle: Boolean
-    /** Monotonic count of reads from the server; any read proves the connection is alive. */
+    fun observeActivity(onReceived: () -> Unit, onSent: () -> Unit)
+    /** Monotonic count of successful, nonempty reads; EOF never proves liveness. */
     fun readMark(): Long
     suspend fun awaitReadAfter(mark: Long, timeoutMillis: Long): Boolean
     fun sendKeepAlive()
@@ -31,39 +31,52 @@ internal class SshHeartbeat(
     private val replyTimeoutMillis = configuredMillis.coerceIn(MinimumReplyTimeoutMillis, MaximumReplyTimeoutMillis)
 
     suspend fun run() {
+        val connection = coordinator.newConnection { counters.increment("sshKeepAlivesSkipped") }
+        transport.observeActivity(connection::onReceived, connection::onSent)
         var backstop = -1
-        while (transport.isConnected) {
-            val interval = coordinator.intervalMillis(configuredMillis)
-            val nextBackstop = (interval + replyTimeoutMillis + BackstopSlackMillis).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            if (nextBackstop != backstop) {
-                transport.setBackstopIntervalMillis(nextBackstop)
-                backstop = nextBackstop
-            }
-            coordinator.awaitBeat(interval)
-            if (!transport.isConnected) return
-            val idle = transport.idle
-            val mark = transport.readMark()
-            try {
-                transport.sendKeepAlive()
-            } catch (_: Exception) {
-                return // The session is going away; its own loss signal reports that.
-            }
-            counters.increment("sshKeepAlivesSent")
-            if (transport.awaitReadAfter(mark, replyTimeoutMillis)) {
-                if (idle) coordinator.onKeepAliveResult(answered = true, intervalMillis = interval)
-            } else {
+        try {
+            while (transport.isConnected) {
+                val probe = connection.awaitProbe(configuredMillis) { interval ->
+                    val nextBackstop = backstopIntervalMillis(interval, configuredMillis)
+                    if (nextBackstop != backstop) {
+                        transport.setBackstopIntervalMillis(nextBackstop)
+                        backstop = nextBackstop
+                    }
+                }
                 if (!transport.isConnected) return
-                counters.increment("sshKeepAliveTimeouts")
-                if (idle) coordinator.onKeepAliveResult(answered = false, intervalMillis = interval)
-                transport.declareDead()
-                return
+                val mark = transport.readMark()
+                try {
+                    transport.sendKeepAlive()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    transport.declareDead()
+                    return
+                }
+                counters.increment("sshKeepAlivesSent")
+                if (transport.awaitReadAfter(mark, replyTimeoutMillis)) {
+                    connection.onResult(probe, answered = true)
+                } else {
+                    if (!transport.isConnected) return
+                    counters.increment("sshKeepAliveTimeouts")
+                    connection.onResult(probe, answered = false)
+                    transport.declareDead()
+                    return
+                }
             }
+        } finally {
+            transport.observeActivity({}, {})
         }
     }
 
-    private companion object {
-        const val MinimumReplyTimeoutMillis = 5_000L
-        const val MaximumReplyTimeoutMillis = 30_000L
-        const val BackstopSlackMillis = 5_000L
+    companion object {
+        private const val MinimumReplyTimeoutMillis = 5_000L
+        private const val MaximumReplyTimeoutMillis = 30_000L
+        private const val BackstopSlackMillis = 5_000L
+
+        fun backstopIntervalMillis(intervalMillis: Long, configuredMillis: Long): Int =
+            (intervalMillis + HeartbeatCoordinator.AlignmentMillis +
+                configuredMillis.coerceIn(MinimumReplyTimeoutMillis, MaximumReplyTimeoutMillis) + BackstopSlackMillis)
+                .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
 }

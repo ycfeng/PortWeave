@@ -1,11 +1,16 @@
 package dev.portweave.tunnel.engine.ssh
 
 import dev.portweave.tunnel.engine.RuntimeWorkPolicy
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.net.ConnectException
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -18,6 +23,67 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class DisconnectAwareSocketFactoryTest {
+    @Test fun onlySuccessfulNonemptyIoCountsAsActivityAndEofNeverAnswersAProbe() = runTest {
+        val input = ByteArrayInputStream(byteArrayOf(0, 1, 2))
+        val output = ByteArrayOutputStream()
+        val socket = object : Socket() {
+            override fun getInputStream() = input
+            override fun getOutputStream() = output
+        }
+        val factory = DisconnectAwareSocketFactory()
+        var received = 0
+        var sent = 0
+        factory.observeActivity({ received++ }, { sent++ })
+        val observedInput = factory.getInputStream(socket)
+        assertEquals(0, observedInput.read(ByteArray(0)))
+        assertEquals(0, received)
+        assertEquals(0, observedInput.read())
+        assertEquals(2, observedInput.read(ByteArray(4)))
+        assertEquals(2, received)
+        val mark = factory.readMark()
+        assertEquals(-1, observedInput.read())
+        assertEquals(-1, observedInput.read(ByteArray(4)))
+        assertEquals(mark, factory.readMark())
+        assertFalse(factory.awaitReadAfter(mark, 10L))
+
+        val observedOutput = factory.getOutputStream(socket)
+        observedOutput.write(7)
+        observedOutput.write(byteArrayOf(8, 9))
+        observedOutput.write(ByteArray(0))
+        assertEquals(2, sent)
+        assertTrue(output.toByteArray().contentEquals(byteArrayOf(7, 8, 9)))
+    }
+
+    @Test fun aReadTimeoutDoesNotProveLivenessOrSignalConnectionLoss() {
+        val socket = object : Socket() {
+            override fun getInputStream() = object : java.io.InputStream() {
+                override fun read(): Int = throw SocketTimeoutException()
+            }
+        }
+        val factory = DisconnectAwareSocketFactory()
+        var received = 0
+        factory.observeActivity({ received++ }, {})
+        assertThrows(SocketTimeoutException::class.java) { factory.getInputStream(socket).read() }
+        assertEquals(0L, factory.readMark())
+        assertEquals(0, received)
+        assertFalse(factory.connectionLost.isCompleted)
+    }
+
+    @Test fun closingTheSocketEndsAPendingReplyWaitWithoutReportingAnAnswer() = runTest {
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            val factory = DisconnectAwareSocketFactory().apply { connectTimeoutMillis = 5_000 }
+            val socket = factory.createSocket("127.0.0.1", server.localPort)
+            server.accept().use {
+                val reply = async { factory.awaitReadAfter(factory.readMark(), 30_000L) }
+                runCurrent()
+                socket.close()
+                runCurrent()
+                assertTrue(reply.isCompleted)
+                assertFalse(reply.await())
+            }
+        }
+    }
+
     @Test fun closingTheEstablishedSocketSignalsConnectionLost() {
         ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
             val factory = DisconnectAwareSocketFactory().apply { connectTimeoutMillis = 5_000 }

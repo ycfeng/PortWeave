@@ -19,6 +19,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import dev.portweave.core.data.settings.PowerProfile
 import dev.portweave.tunnel.engine.RuntimeWorkPolicy
@@ -33,6 +34,8 @@ import org.bouncycastle.openssl.jcajce.JcaPEMWriter
 import org.bouncycastle.openssl.jcajce.JcaPKCS8Generator
 import org.bouncycastle.openssl.jcajce.JceOpenSSLPKCS8EncryptorBuilder
 import org.apache.sshd.common.config.keys.KeyUtils
+import org.apache.sshd.common.channel.RequestHandler
+import org.apache.sshd.common.session.ConnectionService
 import org.apache.sshd.server.SshServer
 import org.apache.sshd.server.auth.password.PasswordAuthenticator
 import org.apache.sshd.server.auth.pubkey.PublickeyAuthenticator
@@ -45,6 +48,61 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SshTunnelIntegrationTest {
+    @Test
+    fun realInboundTrafficSuppressesProbesAndAnIdleOpenClientStillGetsAProbe() = withHarness { harness ->
+        runBlocking {
+            val base = harness.config(SshAuthMethod.PASSWORD)
+            val config = base.copy(spec = (base.spec as TunnelSpec.Ssh).copy(keepAliveSeconds = 1))
+            val pin = harness.backend.discoverHostKey(config).sha256Fingerprint
+            val policy = RuntimeWorkPolicy().apply { visible.value = true }
+            val credentials = SshCredentials(Password.toByteArray(), hostFingerprint = pin.toByteArray())
+            val handle = try { SshTunnelBackend(policy).start(config, credentials) } finally { credentials.close() }
+            try {
+                Socket("127.0.0.1", handle.localEndpoint.port).use { client ->
+                    client.soTimeout = 5_000
+                    repeat(12) { value ->
+                        val payload = byteArrayOf(value.toByte(), 0, 1, 2)
+                        client.getOutputStream().write(payload)
+                        client.getOutputStream().flush()
+                        assertArrayEquals(payload, client.getInputStream().readNBytes(payload.size))
+                        delay(250L)
+                    }
+                    assertEquals(0L, policy.counters.snapshot()["sshKeepAlivesSent"] ?: 0L)
+                    assertEquals(0, harness.keepAliveRequests.get())
+                    assertTrue(policy.counters.snapshot().getValue("sshKeepAlivesSkipped") > 0)
+                    withTimeout(5_000L) {
+                        while (harness.keepAliveRequests.get() == 0) delay(20L)
+                    }
+                    assertEquals(1, harness.keepAliveRequests.get())
+                    assertEquals(1L, policy.counters.snapshot()["sshKeepAlivesSent"])
+                    assertTrue(handle.isConnected)
+                }
+            } finally {
+                handle.stop()
+            }
+        }
+    }
+
+    @Test
+    fun jschDoesNotSendItsConfiguredShortKeepaliveBeforeTheBackgroundDriver() = withHarness { harness ->
+        runBlocking {
+            val base = harness.config(SshAuthMethod.PASSWORD)
+            val config = base.copy(spec = (base.spec as TunnelSpec.Ssh).copy(keepAliveSeconds = 1))
+            val pin = harness.backend.discoverHostKey(config).sha256Fingerprint
+            val policy = RuntimeWorkPolicy()
+            val credentials = SshCredentials(Password.toByteArray(), hostFingerprint = pin.toByteArray())
+            val handle = try { SshTunnelBackend(policy).start(config, credentials) } finally { credentials.close() }
+            try {
+                delay(2_300L)
+                assertTrue(handle.isConnected)
+                assertEquals(0, harness.keepAliveRequests.get())
+                assertEquals(0L, policy.counters.snapshot()["sshKeepAlivesSent"] ?: 0L)
+            } finally {
+                handle.stop()
+            }
+        }
+    }
+
     @Test
     fun saverParksAnIdleSessionAndTheNextClientReopensIt() = withHarness { harness ->
         runBlocking {
@@ -428,6 +486,7 @@ class SshTunnelIntegrationTest {
 }
 
 private class SshHarness : AutoCloseable {
+    val keepAliveRequests = AtomicInteger()
     private val tempDirectory = Files.createTempDirectory("portweave-ssh-test")
     val rsaKeyPair: KeyPair = KeyPairGenerator.getInstance("RSA").apply { initialize(3072) }.generateKeyPair()
     val ed25519KeyPair: KeyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
@@ -447,6 +506,10 @@ private class SshHarness : AutoCloseable {
                 .any { key.encoded.contentEquals(it.public.encoded) }
         }
         forwardingFilter = AcceptAllForwardingFilter.INSTANCE
+        globalRequestHandlers = listOf(RequestHandler<ConnectionService> { _, request, _, _ ->
+            if (request == "keepalive@jcraft.com") keepAliveRequests.incrementAndGet()
+            RequestHandler.Result.Unsupported
+        }) + globalRequestHandlers
         start()
     }
     val backend = SshTunnelBackend()

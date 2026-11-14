@@ -1,6 +1,7 @@
 package dev.portweave.tunnel.engine.stcp
 
 import dev.portweave.tunnel.engine.RuntimeWorkPolicy
+import dev.portweave.tunnel.engine.HeartbeatCoordinator
 import dev.portweave.tunnel.engine.RecoveringBackendHandle
 import dev.portweave.tunnel.engine.BackendAvailability
 import io.github.ycfeng.ocdeck.frpcstcpvisitor.FrpcKeepAliveScheduler
@@ -39,17 +40,24 @@ fun interface FrpcStcpVisitorClientFactory {
 
 /** Routes one STCP client's yamux keepalives through the shared heartbeat, so they line up with SSH beats. */
 class CoordinatedKeepAliveScheduler(private val policy: RuntimeWorkPolicy) : FrpcKeepAliveScheduler {
-    @Volatile private var lastIntervalMillis = 0L
+    private val connection = policy.heartbeat.newConnection { policy.counters.increment("stcpKeepAlivesSkipped") }
+    private var pending: HeartbeatCoordinator.Probe? = null
+
+    override fun forTransport(): FrpcKeepAliveScheduler = CoordinatedKeepAliveScheduler(policy)
+    override fun onReceived() = connection.onReceived()
+    override fun onSent() = connection.onSent()
 
     override suspend fun awaitNextKeepAlive(defaultIntervalMillis: Long) {
-        val interval = policy.heartbeat.intervalMillis(defaultIntervalMillis)
-        lastIntervalMillis = interval
-        policy.heartbeat.awaitBeat(interval)
+        pending = connection.awaitProbe(defaultIntervalMillis)
     }
 
+    override fun onKeepAliveSent() { policy.counters.increment("stcpKeepAlivesSent") }
+
     override fun onKeepAliveResult(answered: Boolean) {
+        val probe = pending ?: return
+        pending = null
         policy.counters.increment(if (answered) "stcpKeepAlivesAnswered" else "stcpKeepAliveTimeouts")
-        policy.heartbeat.onKeepAliveResult(answered, lastIntervalMillis)
+        connection.onResult(probe, answered)
     }
 }
 

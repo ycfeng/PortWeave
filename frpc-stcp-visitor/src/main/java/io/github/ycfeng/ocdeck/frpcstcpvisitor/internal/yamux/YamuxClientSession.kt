@@ -69,6 +69,17 @@ internal class YamuxClientSession(
     parentScope: CoroutineScope,
     internal val config: YamuxConfig = YamuxConfig(),
 ) {
+    private val keepAliveScheduler = config.keepAliveScheduler?.forTransport()
+    private val activityTransport = object : YamuxPhysicalTransport by transport {
+        override suspend fun read(destination: ByteArray, offset: Int, length: Int): Int =
+            transport.read(destination, offset, length).also { if (it > 0) keepAliveScheduler?.onReceived() }
+
+        override suspend fun writeFully(source: ByteArray, offset: Int, length: Int) {
+            transport.writeFully(source, offset, length)
+            if (length > 0) keepAliveScheduler?.onSent()
+        }
+    }
+
     private val stateLock = Any()
     private val endingLock = Any()
     private val sessionJob = SupervisorJob()
@@ -114,7 +125,7 @@ internal class YamuxClientSession(
     private var ending = false
 
     private val writer = YamuxFrameWriter(
-        transport = transport,
+        transport = activityTransport,
         config = config,
         scope = scope,
         onFatalFailure = ::terminateNow,
@@ -751,7 +762,7 @@ internal class YamuxClientSession(
     private suspend fun runReader() {
         val headerScratch = ByteArray(YamuxProtocol.HEADER_SIZE)
         while (!ending) {
-            val header = YamuxFrameCodec.readHeaderOrNull(transport, headerScratch)
+            val header = YamuxFrameCodec.readHeaderOrNull(activityTransport, headerScratch)
                 ?: throw YamuxTransportFailure(YamuxTransportOperation.READ)
             handleFrame(header)
         }
@@ -930,7 +941,7 @@ internal class YamuxClientSession(
         }
         val payload = try {
             YamuxFrameCodec.readDataSegments(
-                transport = transport,
+                transport = activityTransport,
                 length = header.length,
                 maximumLength = config.maxDataFrameSize,
                 segmentSize = config.receiveSegmentSize,
@@ -967,7 +978,7 @@ internal class YamuxClientSession(
     private suspend fun discardDataBody(header: YamuxFrameHeader) {
         if (header.type != YamuxFrameType.DATA) return
         YamuxFrameCodec.discardData(
-            transport = transport,
+            transport = activityTransport,
             length = header.length,
             maximumLength = config.maxDataFrameSize,
             segmentSize = config.receiveSegmentSize,
@@ -980,7 +991,7 @@ internal class YamuxClientSession(
             throw YamuxProtocolFailure(YamuxProtocolError.RECEIVE_WINDOW_EXCEEDED)
         }
         YamuxFrameCodec.discardData(
-            transport = transport,
+            transport = activityTransport,
             length = header.length,
             maximumLength = YamuxProtocol.INITIAL_STREAM_WINDOW.toInt(),
             segmentSize = config.receiveSegmentSize,
@@ -1018,6 +1029,7 @@ internal class YamuxClientSession(
                     length = id,
                 ),
             )
+            if (timeoutKind == YamuxTimeoutKind.KEEPALIVE) keepAliveScheduler?.onKeepAliveSent()
             val started = TimeSource.Monotonic.markNow()
             val response = withTimeoutOrNull(config.keepAliveTimeoutMillis) {
                 select {
@@ -1053,7 +1065,7 @@ internal class YamuxClientSession(
     }
 
     private suspend fun runKeepAlive() {
-        val scheduler = config.keepAliveScheduler
+        val scheduler = keepAliveScheduler
         while (!ending) {
             if (scheduler == null) delay(config.keepAliveIntervalMillis)
             else scheduler.awaitNextKeepAlive(config.keepAliveIntervalMillis)
@@ -1068,7 +1080,9 @@ internal class YamuxClientSession(
                 terminateNow(failure)
                 return
             } catch (failure: YamuxFailure) {
-                if (failure is YamuxTimeoutFailure) scheduler?.onKeepAliveResult(answered = false)
+                if (failure is YamuxTimeoutFailure && failure.kind == YamuxTimeoutKind.KEEPALIVE) {
+                    scheduler?.onKeepAliveResult(answered = false)
+                }
                 if (!ending) terminateNow(failure)
                 return
             } catch (failure: Exception) {

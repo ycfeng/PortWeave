@@ -36,7 +36,10 @@ enum class RuntimeMode(val maximumRetryDelayMillis: Long, val dormantAfterFailur
     DEVICE_IDLE(15 * 60_000L, 1),
 }
 
-class RuntimeWorkPolicy(val counters: RuntimeWorkCounters = RuntimeWorkCounters()) {
+class RuntimeWorkPolicy(
+    val counters: RuntimeWorkCounters = RuntimeWorkCounters(),
+    heartbeatClock: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
     val interactive = MutableStateFlow(true)
     val deviceIdle = MutableStateFlow(false)
     val visible = MutableStateFlow(false)
@@ -44,10 +47,10 @@ class RuntimeWorkPolicy(val counters: RuntimeWorkCounters = RuntimeWorkCounters(
     val profile = MutableStateFlow(PowerProfile.BALANCED)
     /** Identifies the settled default network (its handle), so learned keepalive intervals stay per network. */
     val networkKey = MutableStateFlow<Long?>(null)
-    private val networkChanges = MutableStateFlow(0L)
+    internal val networkChanges = MutableStateFlow(0L)
 
     /** Keepalive cadence shared by every tunnel in the process. */
-    val heartbeat = HeartbeatCoordinator(this)
+    val heartbeat = HeartbeatCoordinator(this, heartbeatClock)
 
     /** Under [PowerProfile.SAVER], how long an SSH tunnel must sit idle in the background before parking its session. */
     @Volatile var standbyAfterIdleMillis: Long = 5 * 60_000L

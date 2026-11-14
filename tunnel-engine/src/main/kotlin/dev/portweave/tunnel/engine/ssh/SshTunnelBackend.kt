@@ -156,7 +156,12 @@ class SshTunnelBackend internal constructor(
             try {
                 configureIdentityVerification(session, repository)
                 session.setConfig("PreferredAuthentications", ssh.authMethod.preferredAuthentications())
-                session.setServerAliveInterval(secondsToMillis(ssh.keepAliveSeconds))
+                val configuredKeepAliveMillis = ssh.keepAliveSeconds * 1_000L
+                // Arm the long fallback before JSch starts its reader, so its first read cannot send an early ping.
+                session.setServerAliveInterval(SshHeartbeat.backstopIntervalMillis(
+                    workPolicy.heartbeat.intervalMillis(configuredKeepAliveMillis),
+                    configuredKeepAliveMillis,
+                ))
                 when (ssh.authMethod) {
                     SshAuthMethod.PASSWORD -> session.setPassword(requireNotNull(credentials.password))
                     SshAuthMethod.PRIVATE_KEY -> session.addIdentity(
@@ -433,7 +438,8 @@ private class JschSessionHandle(
         val session = target.session
         val transport = object : SshKeepAliveTransport {
             override val isConnected: Boolean get() = session.isConnected
-            override val idle: Boolean get() = metricsTracker.metrics.value.activeConnections == 0
+            override fun observeActivity(onReceived: () -> Unit, onSent: () -> Unit) =
+                target.socketFactory.observeActivity(onReceived, onSent)
             override fun readMark(): Long = target.socketFactory.readMark()
             override suspend fun awaitReadAfter(mark: Long, timeoutMillis: Long) =
                 target.socketFactory.awaitReadAfter(mark, timeoutMillis)

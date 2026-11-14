@@ -2,6 +2,7 @@ package dev.portweave.tunnel.engine.ssh
 
 import com.jcraft.jsch.SocketFactory
 import java.io.FilterInputStream
+import java.io.FilterOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -9,6 +10,7 @@ import java.net.Socket
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -31,18 +33,30 @@ internal class DisconnectAwareSocketFactory : SocketFactory {
     // Only JSch's single reader thread reads the stream, so a volatile counter is enough.
     @Volatile private var reads = 0L
     private val readWaiter = AtomicReference<CompletableDeferred<Unit>?>()
+    @Volatile private var onReceived: () -> Unit = {}
+    @Volatile private var onSent: () -> Unit = {}
 
-    /** Counts reads that returned data or EOF; a change proves the server is still talking. */
+    fun observeActivity(onReceived: () -> Unit, onSent: () -> Unit) {
+        this.onReceived = onReceived
+        this.onSent = onSent
+    }
+
+    /** Counts only successful reads; EOF and zero-length reads never prove liveness. */
     fun readMark(): Long = reads
 
     suspend fun awaitReadAfter(mark: Long, timeoutMillis: Long): Boolean = withTimeoutOrNull(timeoutMillis) {
-        while (reads == mark) {
+        while (reads == mark && !lost.isCompleted) {
             val waiter = CompletableDeferred<Unit>()
-            readWaiter.set(waiter)
-            if (reads != mark) break
-            waiter.await()
+            try {
+                readWaiter.set(waiter)
+                if (reads != mark) break
+                select { waiter.onAwait { }; lost.onAwait { } }
+            } finally {
+                readWaiter.compareAndSet(waiter, null)
+            }
         }
-    } != null
+        reads != mark
+    } == true
 
     override fun createSocket(host: String, port: Int): Socket {
         val socket = SignallingSocket(lost)
@@ -58,16 +72,26 @@ internal class DisconnectAwareSocketFactory : SocketFactory {
     }
 
     override fun getInputStream(socket: Socket): InputStream = object : FilterInputStream(socket.getInputStream()) {
-        override fun read(): Int = super.read().also { observed() }
-        override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also { if (it != 0) observed() }
+        override fun read(): Int = super.read().also { if (it >= 0) observed() }
+        override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also { if (it > 0) observed() }
     }
 
     private fun observed() {
+        onReceived()
         reads += 1
         readWaiter.getAndSet(null)?.complete(Unit)
     }
 
-    override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
+    override fun getOutputStream(socket: Socket): OutputStream = object : FilterOutputStream(socket.getOutputStream()) {
+        override fun write(value: Int) {
+            out.write(value)
+            onSent()
+        }
+        override fun write(bytes: ByteArray, offset: Int, length: Int) {
+            out.write(bytes, offset, length)
+            if (length > 0) onSent()
+        }
+    }
 
     /**
      * Closes the socket even while it is still connecting. `Session.disconnect()` is a no-op until the TCP
