@@ -102,6 +102,7 @@ interface SshBackend {
 class SshTunnelBackend internal constructor(
     private val sessionFactory: SshSessionFactory,
     private val workPolicy: dev.portweave.tunnel.engine.RuntimeWorkPolicy = dev.portweave.tunnel.engine.RuntimeWorkPolicy(),
+    private val sessions: SshSessionPool = SshSessionPool(),
 ) : SshBackend {
     constructor(workPolicy: dev.portweave.tunnel.engine.RuntimeWorkPolicy = dev.portweave.tunnel.engine.RuntimeWorkPolicy()) : this(JschSessionFactory, workPolicy)
 
@@ -144,63 +145,92 @@ class SshTunnelBackend internal constructor(
             val ssh = requireSsh(config)
             val endpoint = requireRemoteEndpoint(ssh)
             validateStart(config, ssh, endpoint, credentials)
-            val fingerprint = credentials.hostFingerprint.toString(Charsets.UTF_8)
-            val repository = try {
-                PinnedSshHostKeyRepository(fingerprint)
-            } finally {
-                // The String is short-lived and never logged; source bytes are wiped by the caller.
+            val key = SshSessionKey(
+                host = endpoint.host,
+                port = endpoint.port,
+                username = ssh.username,
+                authMethod = ssh.authMethod,
+                keepAliveSeconds = ssh.keepAliveSeconds,
+                secretDigest = SshSessionIdentity.secretDigest(credentials),
+                hostKeyDigest = SshSessionIdentity.hostKeyDigest(credentials),
+            )
+            val lease = sessions.acquire(key, workPolicy) {
+                connectSession(config, ssh, endpoint, credentials)
             }
-            val session = sessionFactory.create(ssh.username, endpoint.host, endpoint.port)
-            session.setWorkPolicy(workPolicy)
-            val startedAtNanos = System.nanoTime()
             try {
-                configureIdentityVerification(session, repository)
-                session.setConfig("PreferredAuthentications", ssh.authMethod.preferredAuthentications())
-                val configuredKeepAliveMillis = ssh.keepAliveSeconds * 1_000L
-                // Arm the long fallback before JSch starts its reader, so its first read cannot send an early ping.
-                session.setServerAliveInterval(SshHeartbeat.backstopIntervalMillis(
-                    workPolicy.heartbeat.intervalMillis(configuredKeepAliveMillis),
-                    configuredKeepAliveMillis,
-                ))
-                when (ssh.authMethod) {
-                    SshAuthMethod.PASSWORD -> session.setPassword(requireNotNull(credentials.password))
-                    SshAuthMethod.PRIVATE_KEY -> session.addIdentity(
-                        "portweave-${config.id}",
-                        requireNotNull(credentials.privateKey),
-                        credentials.passphrase,
-                    )
-                }
-                session.connectCancellable(secondsToMillis(ssh.connectTimeoutSeconds))
-                if (repository.mismatchObserved || repository.matchedFingerprint == null) {
-                    throw SshBackendException(
-                        TunnelError(TunnelErrorCode.SSH_HOST_KEY_MISMATCH, false, "ssh_host_key_mismatch"),
-                    )
-                }
-                val boundPort = session.setPortForwardingL(
+                val boundPort = lease.handle.setPortForwardingL(
                     "127.0.0.1",
                     config.localPort,
                     ssh.remoteTargetHost,
                     ssh.remoteTargetPort,
                 )
-                session.setHandshakeLatency((System.nanoTime() - startedAtNanos) / 1_000_000L)
-                session.startHeartbeat(workPolicy, secondsToMillis(ssh.keepAliveSeconds).toLong())
-                SshBackendHandle(session, boundPort, workPolicy)
+                SshBackendHandle(lease, boundPort, workPolicy)
             } catch (cancellation: CancellationException) {
-                session.disconnectSafely()
+                lease.close(config.localPort)
                 throw cancellation
-            } catch (failure: SshBackendException) {
-                session.disconnectSafely()
-                throw failure
             } catch (failure: Exception) {
-                session.disconnectSafely()
-                if (repository.mismatchObserved) {
-                    throw SshBackendException(
-                        TunnelError(TunnelErrorCode.SSH_HOST_KEY_MISMATCH, false, "ssh_host_key_mismatch"),
-                    )
-                }
+                lease.close(config.localPort)
                 throw mapFailure(failure, ssh.authMethod)
             }
         }
+
+    /**
+     * Establishes one physical session. Every mapping that joins an existing [SshSessionPool] entry skips this, which
+     * is the whole point: its heartbeat, host-key pinning and authentication already happened for the same identity.
+     */
+    private suspend fun connectSession(
+        config: TunnelConfig,
+        ssh: TunnelSpec.Ssh,
+        endpoint: EndpointSource.Remote,
+        credentials: SshCredentials,
+    ): SshSessionHandle {
+        val fingerprint = credentials.hostFingerprint.toString(Charsets.UTF_8)
+        val repository = PinnedSshHostKeyRepository(fingerprint)
+        val session = sessionFactory.create(ssh.username, endpoint.host, endpoint.port)
+        session.setWorkPolicy(workPolicy)
+        val startedAtNanos = System.nanoTime()
+        try {
+            configureIdentityVerification(session, repository)
+            session.setConfig("PreferredAuthentications", ssh.authMethod.preferredAuthentications())
+            val configuredKeepAliveMillis = ssh.keepAliveSeconds * 1_000L
+            // Arm the long fallback before JSch starts its reader, so its first read cannot send an early ping.
+            session.setServerAliveInterval(SshHeartbeat.backstopIntervalMillis(
+                workPolicy.heartbeat.intervalMillis(configuredKeepAliveMillis),
+                configuredKeepAliveMillis,
+            ))
+            when (ssh.authMethod) {
+                SshAuthMethod.PASSWORD -> session.setPassword(requireNotNull(credentials.password))
+                SshAuthMethod.PRIVATE_KEY -> session.addIdentity(
+                    "portweave-${config.id}",
+                    requireNotNull(credentials.privateKey),
+                    credentials.passphrase,
+                )
+            }
+            session.connectCancellable(secondsToMillis(ssh.connectTimeoutSeconds))
+            if (repository.mismatchObserved || repository.matchedFingerprint == null) {
+                throw SshBackendException(
+                    TunnelError(TunnelErrorCode.SSH_HOST_KEY_MISMATCH, false, "ssh_host_key_mismatch"),
+                )
+            }
+            session.setHandshakeLatency((System.nanoTime() - startedAtNanos) / 1_000_000L)
+            session.startHeartbeat(workPolicy, secondsToMillis(ssh.keepAliveSeconds).toLong())
+            return session
+        } catch (cancellation: CancellationException) {
+            session.disconnectSafely()
+            throw cancellation
+        } catch (failure: SshBackendException) {
+            session.disconnectSafely()
+            throw failure
+        } catch (failure: Exception) {
+            session.disconnectSafely()
+            if (repository.mismatchObserved) {
+                throw SshBackendException(
+                    TunnelError(TunnelErrorCode.SSH_HOST_KEY_MISMATCH, false, "ssh_host_key_mismatch"),
+                )
+            }
+            throw mapFailure(failure, ssh.authMethod)
+        }
+    }
 
     private fun configureIdentityVerification(session: SshSessionHandle, repository: HostKeyRepository) {
         session.setHostKeyRepository(repository)
@@ -294,20 +324,33 @@ class SshTunnelBackend internal constructor(
 }
 
 class SshBackendHandle internal constructor(
-    private val session: SshSessionHandle,
-    port: Int,
+    private val attachment: SessionAttachment,
+    private val port: Int,
     private val workPolicy: dev.portweave.tunnel.engine.RuntimeWorkPolicy = dev.portweave.tunnel.engine.RuntimeWorkPolicy(),
 ) : BackendHandle {
+    /** A handle that owns its session outright; the unshared path used by tests and by single-mapping servers. */
+    internal constructor(
+        session: SshSessionHandle,
+        port: Int,
+        workPolicy: dev.portweave.tunnel.engine.RuntimeWorkPolicy = dev.portweave.tunnel.engine.RuntimeWorkPolicy(),
+    ) : this(SoloAttachment(session, workPolicy), port, workPolicy)
+
+    private val session: SshSessionHandle get() = attachment.handle
+
     override val kind = TunnelKind.SSH
     override val localEndpoint = LocalEndpoint("127.0.0.1", port)
     override val isConnected: Boolean get() = session.isConnected
     override val capabilities: BackendCapabilities get() = session.capabilities.copy(handshakeLatency = true)
+    /**
+     * Metrics belong to the session, so mappings that share one report the same connection count and byte totals.
+     * Standby relies on that session-wide count: no client on any mapping is exactly when the session may park.
+     */
     override val metrics: StateFlow<BackendMetrics> get() = session.metrics
     override val standby: StateFlow<Boolean> get() = session.standbyState
 
     internal fun enableStandby(credentials: suspend () -> SshCredentials, setting: dev.portweave.core.model.StandbyPolicy) =
-        session.enableStandby(workPolicy, credentials, setting)
-    override fun setDependencyInUse(inUse: Boolean) = session.setDependencyInUse(inUse)
+        attachment.enableStandby(credentials, setting)
+    override fun setDependencyInUse(inUse: Boolean) = attachment.setDependencyInUse(inUse)
 
     override suspend fun awaitConnectionLost() {
         val lost = session.connectionLost
@@ -326,7 +369,7 @@ class SshBackendHandle internal constructor(
         }
     }
 
-    override suspend fun stop() = withContext(NonCancellable + Dispatchers.IO) { session.disconnectSafely() }
+    override suspend fun stop() = withContext(NonCancellable + Dispatchers.IO) { attachment.close(port) }
 
     private companion object {
         const val SafetyCheckMillis = 60_000L
@@ -362,6 +405,8 @@ internal interface SshSessionHandle {
     fun setPassword(password: ByteArray)
     fun connect(timeoutMillis: Int)
     fun setPortForwardingL(bindAddress: String, localPort: Int, remoteHost: String, remotePort: Int): Int
+    /** Closes one mapping's listener while the session may still serve other mappings; no-op by default. */
+    fun closePortForwarding(port: Int) {}
     fun disconnect()
 }
 
@@ -409,6 +454,7 @@ private class JschSessionHandle(
     private var identityName: String? = null
     private var policy: dev.portweave.tunnel.engine.RuntimeWorkPolicy? = null
     private var keepAliveMillis = 0L
+    private var standbyJob: Job? = null
     @Volatile private var reopenCredentials: (suspend () -> SshCredentials)? = null
 
     override val isConnected: Boolean get() = !lost.isCompleted && (mutableStandby.value || live.session.isConnected)
@@ -465,7 +511,8 @@ private class JschSessionHandle(
     ) {
         this.policy = policy
         reopenCredentials = credentials
-        scope.launch {
+        standbyJob?.cancel()
+        standbyJob = scope.launch {
             combine(policy.profile, policy.visible, metricsTracker.metrics, mutableStandby, dependencyInUse) { _, _, metrics, parked, required ->
                 policy.allowsStandby(setting) && !required && metrics.activeConnections == 0 && !parked
             }.distinctUntilChanged().collectLatest { idle ->
@@ -618,6 +665,11 @@ private class JschSessionHandle(
         forwarders += forwarder
         return boundPort
     }
+    /** Detaches one mapping without touching the session other mappings still use. */
+    override fun closePortForwarding(port: Int) {
+        forwarders.firstOrNull { it.port == port }?.close()
+    }
+
     override fun disconnect() {
         val current = synchronized(lifecycleLock) {
             if (!closed.compareAndSet(false, true)) return
@@ -659,6 +711,9 @@ private class LoopbackForwarder(
     private val executor = Executors.newCachedThreadPool { task ->
         Thread(task, "portweave-ssh-forward").apply { isDaemon = true }
     }
+
+    /** The port actually bound; valid once [start] returned. */
+    val port: Int get() = serverSocket.localPort
 
     fun start(): Int {
         // Reconnects must be able to bind while old client connections are in TIME_WAIT.

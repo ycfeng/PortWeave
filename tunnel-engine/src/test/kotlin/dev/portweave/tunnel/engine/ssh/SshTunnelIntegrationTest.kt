@@ -74,7 +74,9 @@ class SshTunnelIntegrationTest {
             val config = harness.config(SshAuthMethod.PASSWORD)
             val pin = harness.backend.discoverHostKey(config).sha256Fingerprint
             for ((setting, profile, parks) in listOf(
-                Triple(dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL, PowerProfile.BALANCED, false),
+                // Balanced follows the global profile: only realtime keeps an idle session connected.
+                Triple(dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL, PowerProfile.BALANCED, true),
+                Triple(dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL, PowerProfile.REALTIME, false),
                 Triple(dev.portweave.core.model.StandbyPolicy.IDLE_STANDBY, PowerProfile.BALANCED, true),
                 Triple(dev.portweave.core.model.StandbyPolicy.KEEP_CONNECTED, PowerProfile.SAVER, false),
             )) {
@@ -262,6 +264,48 @@ class SshTunnelIntegrationTest {
                 assertTrue(!handle.isConnected)
             } finally {
                 handle.stop()
+            }
+        }
+    }
+
+    @Test
+    fun twoMappingsToTheSameServerShareOnePhysicalSession() = withHarness { harness ->
+        runBlocking {
+            val policy = RuntimeWorkPolicy()
+            val backend = SshTunnelBackend(policy)
+            val firstConfig = harness.config(SshAuthMethod.PASSWORD)
+            val pin = backend.discoverHostKey(firstConfig).sha256Fingerprint
+            val first = backend.start(
+                firstConfig,
+                SshCredentials(Password.toByteArray(), hostFingerprint = pin.toByteArray()),
+            )
+            // Allocated only after the first listener is bound, so the kernel cannot hand out the same port.
+            val secondConfig = harness.config(SshAuthMethod.PASSWORD)
+            val second = try {
+                backend.start(
+                    secondConfig,
+                    SshCredentials(Password.toByteArray(), hostFingerprint = pin.toByteArray()),
+                )
+            } catch (failure: Throwable) {
+                first.stop()
+                throw failure
+            }
+            try {
+                val up = ByteArray(8 * 1024) { index -> (index % 241).toByte() }
+                val down = ByteArray(8 * 1024) { index -> (index % 239).toByte() }
+                assertArrayEquals(up, roundTrip(first.localEndpoint.port, up))
+                assertArrayEquals(down, roundTrip(second.localEndpoint.port, down))
+
+                assertEquals(1L, policy.counters.snapshot()["sshSessionsCreated"])
+                assertEquals(1L, policy.counters.snapshot()["sshSessionJoins"])
+
+                // Stopping one mapping must leave the shared session serving the other one.
+                first.stop()
+                assertTrue(second.isConnected)
+                assertArrayEquals(down, roundTrip(second.localEndpoint.port, down))
+            } finally {
+                runCatching { first.stop() }
+                second.stop()
             }
         }
     }

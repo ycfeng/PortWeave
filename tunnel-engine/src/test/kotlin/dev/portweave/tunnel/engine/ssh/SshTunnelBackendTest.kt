@@ -5,12 +5,16 @@ import com.jcraft.jsch.JSchException
 import dev.portweave.core.model.EndpointSource
 import dev.portweave.core.model.SshAuthMethod
 import dev.portweave.core.model.SshServerIdentity
+import dev.portweave.core.model.StandbyPolicy
 import dev.portweave.core.model.TunnelConfig
 import dev.portweave.core.model.TunnelKind
 import dev.portweave.core.model.TunnelSpec
+import dev.portweave.tunnel.engine.RuntimeWorkPolicy
 import dev.portweave.tunnel.engine.TunnelErrorCode
 import java.util.concurrent.CopyOnWriteArrayList
 import java.net.SocketTimeoutException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
@@ -86,7 +90,7 @@ class SshTunnelBackendTest {
             hostFingerprint = SshHostKeyFingerprint.sha256(hostKey).toByteArray(),
         )
 
-        SshTunnelBackend(factory).start(config(SshAuthMethod.PRIVATE_KEY), credentials).stop()
+        SshTunnelBackend(factory).start(config(auth = SshAuthMethod.PRIVATE_KEY), credentials).stop()
 
         assertTrue("identity" in factory.sessions.single().operations)
         assertFalse("password" in factory.sessions.single().operations)
@@ -126,7 +130,7 @@ class SshTunnelBackendTest {
                 hostFingerprint = SshHostKeyFingerprint.sha256(hostKey).toByteArray(),
             ).use { credentials ->
                 val failure = assertThrows(SshBackendException::class.java) {
-                    runBlocking { SshTunnelBackend(factory).start(config(SshAuthMethod.PRIVATE_KEY), credentials) }
+                    runBlocking { SshTunnelBackend(factory).start(config(auth = SshAuthMethod.PRIVATE_KEY), credentials) }
                 }
                 assertEquals(code, failure.tunnelError.code)
                 assertEquals(messageKey, failure.tunnelError.messageKey)
@@ -162,6 +166,107 @@ class SshTunnelBackendTest {
         assertEquals(TunnelErrorCode.SSH_ALGORITHM_UNSUPPORTED, failure.tunnelError.code)
         assertTrue("disconnect" in factory.sessions.single().operations)
     }
+
+    @Test
+    fun mappingsWithTheSameIdentityShareOneSession() = runBlocking {
+        val hostKey = "shared-host-key".toByteArray()
+        val factory = RecordingFactory(hostKey)
+        val backend = SshTunnelBackend(factory)
+        val first = backend.start(config(), credentials(hostKey, "password"))
+        val second = backend.start(config(localPort = 15433), credentials(hostKey, "password"))
+
+        assertEquals(1, factory.sessions.size)
+        val session = factory.sessions.single()
+        assertEquals(2, session.operations.count { it == "forward" })
+        // One physical connection: one authentication and one keepalive arming for both mappings.
+        assertEquals(1, session.operations.count { it == "connect" })
+        assertEquals(1, session.operations.count { it == "keepalive" })
+
+        first.stop()
+        assertTrue(session.isConnected)
+        assertEquals("closeForwarder:15432", session.operations.last())
+
+        second.stop()
+        assertFalse(session.isConnected)
+        assertEquals("disconnect", session.operations.last())
+    }
+
+    @Test
+    fun differentCredentialsOrCadenceDoNotShareTheSession() = runBlocking {
+        val hostKey = "different-host-key".toByteArray()
+        val factory = RecordingFactory(hostKey)
+        val backend = SshTunnelBackend(factory)
+        val first = backend.start(config(), credentials(hostKey, "one"))
+        val second = backend.start(config(localPort = 15433), credentials(hostKey, "two"))
+        assertEquals(2, factory.sessions.size)
+
+        val third = backend.start(config(localPort = 15434, keepAlive = 120), credentials(hostKey, "one"))
+        assertEquals(3, factory.sessions.size)
+
+        first.stop()
+        second.stop()
+        third.stop()
+    }
+
+    @Test
+    fun keepConnectedMemberVetoesStandbyForTheSharedSession() = runBlocking {
+        val hostKey = "standby-host-key".toByteArray()
+        val factory = RecordingFactory(hostKey)
+        val backend = SshTunnelBackend(factory)
+        val keep = backend.startWithStandby(config(), { credentials(hostKey, "password") })
+        val pinned = backend.startWithStandby(
+            config(localPort = 15433, standby = StandbyPolicy.KEEP_CONNECTED),
+            { credentials(hostKey, "password") },
+        )
+
+        assertEquals(1, factory.sessions.size)
+        val session = factory.sessions.single()
+        assertTrue("standby:KEEP_CONNECTED" in session.operations)
+
+        keep.stop()
+        assertTrue("standby:FOLLOW_GLOBAL" in session.operations)
+        pinned.stop()
+    }
+
+    @Test
+    fun dependentMappingFromAnyMemberKeepsTheSharedSessionAwake() = runBlocking {
+        val hostKey = "dependency-host-key".toByteArray()
+        val factory = RecordingFactory(hostKey)
+        val backend = SshTunnelBackend(factory)
+        val first = backend.start(config(), credentials(hostKey, "password"))
+        val second = backend.start(config(localPort = 15433), credentials(hostKey, "password"))
+        val session = factory.sessions.single()
+
+        first.setDependencyInUse(true)
+        second.setDependencyInUse(false)
+        assertEquals(1, session.operations.count { it == "dependency:true" })
+
+        first.setDependencyInUse(false)
+        assertTrue("dependency:false" in session.operations)
+
+        first.stop()
+        second.stop()
+    }
+
+    @Test
+    fun aLostSharedSessionIsReplacedOnTheNextStart() = runBlocking {
+        val hostKey = "lost-host-key".toByteArray()
+        val factory = RecordingFactory(hostKey)
+        val backend = SshTunnelBackend(factory)
+        val first = backend.start(config(), credentials(hostKey, "password"))
+        factory.sessions.single().lose()
+
+        val second = backend.start(config(localPort = 15433), credentials(hostKey, "password"))
+        assertEquals(2, factory.sessions.size)
+
+        first.stop()
+        second.stop()
+    }
+
+    private fun credentials(hostKey: ByteArray, password: String) = SshCredentials(
+        password = password.toByteArray(),
+        hostFingerprint = SshHostKeyFingerprint.sha256(hostKey).toByteArray(),
+    )
 }
 
 private class RecordingFactory(private val hostKey: ByteArray, private val connectFailure: Exception? = null) : SshSessionFactory {
@@ -177,9 +282,28 @@ private class RecordingSession(
 ) : SshSessionHandle {
     val operations = mutableListOf<String>()
     private var repository: HostKeyRepository? = null
+    private val lost = CompletableDeferred<Unit>()
     var bindAddress: String? = null
     override var isConnected: Boolean = false
         private set
+
+    override val connectionLost: Deferred<Unit> get() = lost
+
+    /** Simulates the socket reporting its own close, as a real dropped connection would. */
+    fun lose() {
+        isConnected = false
+        lost.complete(Unit)
+    }
+
+    override fun closePortForwarding(port: Int) { operations += "closeForwarder:$port" }
+    override fun setDependencyInUse(inUse: Boolean) { operations += "dependency:$inUse" }
+    override fun enableStandby(
+        policy: RuntimeWorkPolicy,
+        credentials: suspend () -> SshCredentials,
+        setting: StandbyPolicy,
+    ) {
+        operations += "standby:$setting"
+    }
 
     override fun setHostKeyRepository(repository: HostKeyRepository) {
         operations += "repository"
@@ -211,17 +335,24 @@ private class RecordingSession(
     }
 }
 
-private fun config(auth: SshAuthMethod = SshAuthMethod.PASSWORD): TunnelConfig = TunnelConfig.empty(
+private fun config(
+    localPort: Int = 15432,
+    auth: SshAuthMethod = SshAuthMethod.PASSWORD,
+    standby: StandbyPolicy = StandbyPolicy.FOLLOW_GLOBAL,
+    keepAlive: Int = 30,
+): TunnelConfig = TunnelConfig.empty(
     TunnelKind.SSH,
     "SSH test",
-    15432,
+    localPort,
     1L,
 ).copy(
+    standbyPolicy = standby,
     spec = TunnelSpec.Ssh(
         endpoint = EndpointSource.Remote("ssh.example.test", 22),
         identity = SshServerIdentity("ssh.example.test", 22),
         username = "tester",
         authMethod = auth,
+        keepAliveSeconds = keepAlive,
         remoteTargetHost = "database.internal",
         remoteTargetPort = 5432,
     ),
