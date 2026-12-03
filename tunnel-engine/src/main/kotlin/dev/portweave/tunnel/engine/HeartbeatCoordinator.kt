@@ -61,8 +61,9 @@ class HeartbeatCoordinator internal constructor(
 
         /**
          * Rechecks activity at the silence deadline rather than creating per-packet timers. Policy changes recompute
-         * the deadline. Alignment adds at most [AlignmentMillis] and never sends early. A late coroutine sends one
-         * probe without catching up missed beats, and its result does not teach from a device-sleep delay.
+         * the deadline, and in the background [plannedBeat] nudges it onto the shared beat grid so several tunnels
+         * land in one radio window; that adds at most [MaximumAlignmentMillis] and never sends early. A late coroutine
+         * sends one probe without catching up missed beats, and its result does not teach from a sleep delay.
          */
         suspend fun awaitProbe(configuredMillis: Long, onInterval: (Long) -> Unit = {}): Probe {
             while (true) {
@@ -76,8 +77,8 @@ class HeartbeatCoordinator internal constructor(
                 val interval = intervalMillis(configuredMillis)
                 onInterval(interval)
                 val received = synchronized(this) { receivedAtMillis }
-                val deadline = align(received + interval)
-                val wait = deadline - nowMillis()
+                val plannedAt = plannedBeat(received + interval, interval, context.adaptive)
+                val wait = plannedAt - nowMillis()
                 if (wait > 0) {
                     withTimeoutOrNull(wait) {
                         combine(policy.visible, policy.profile, policy.networkKey, policy.networkChanges) { _, _, _, _ ->
@@ -100,7 +101,7 @@ class HeartbeatCoordinator internal constructor(
                             level = memory.level,
                             sentAtMillis = now,
                             quiet = now - maxOf(receivedAtMillis, sentAtMillis, contextSinceMillis) >= interval,
-                            punctual = now - deadline <= MaximumLearningDelayMillis,
+                            punctual = now - plannedAt <= MaximumLearningDelayMillis,
                         ).also { pending = it }
                     }
                 }
@@ -159,11 +160,35 @@ class HeartbeatCoordinator internal constructor(
         Memory(level = if (context.profile == PowerProfile.SAVER) 1 else 0)
     }
 
-    private fun align(deadlineMillis: Long): Long = deadlineMillis + Math.floorMod(-deadlineMillis, AlignmentMillis)
+    /**
+     * Background beats slide toward a shared grid whose period is the interval plus [AlignmentSlackMillis]. The
+     * padding matters: a beat's reply lands a moment after the beat, so a grid of exactly `interval` would always
+     * be just missed and every round would jump another period. Each round moves at most [MaximumPhaseStepMillis],
+     * so tunnels started at different times converge within a few rounds and wake the radio once instead of once
+     * each; a beat is never sent before the full silence interval. Foreground beats keep one-second rounding.
+     */
+    private fun plannedBeat(deadlineMillis: Long, intervalMillis: Long, adaptive: Boolean): Long {
+        if (!adaptive) return roundUp(deadlineMillis, BaselineAlignmentMillis)
+        val period = intervalMillis + AlignmentSlackMillis
+        val grid = roundUp(deadlineMillis, period)
+        val step = (intervalMillis / 2).coerceIn(MinimumPhaseStepMillis, MaximumPhaseStepMillis)
+        return deadlineMillis + minOf(grid - deadlineMillis, step)
+    }
+
+    private fun roundUp(value: Long, unit: Long): Long = value + Math.floorMod(-value, unit)
 
     companion object {
         val Ladder = longArrayOf(60_000L, 90_000L, 120_000L, 180_000L, 240_000L)
-        const val AlignmentMillis = 1_000L
+
+        private const val MaximumPhaseStepMillis = 30_000L
+
+        /** Upper bound on how long alignment may delay a beat; the SSH backstop is armed from this. */
+        const val MaximumAlignmentMillis = MaximumPhaseStepMillis
+        private const val BaselineAlignmentMillis = 1_000L
+
+        /** Grid padding so a reply arriving just after a beat cannot make the next round skip a whole period. */
+        private const val AlignmentSlackMillis = 5_000L
+        private const val MinimumPhaseStepMillis = 5_000L
         private const val MaximumLearningDelayMillis = 5_000L
         private const val MaximumNetworks = 8
     }

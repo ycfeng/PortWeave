@@ -22,12 +22,12 @@ class SshHeartbeatTest {
         val transport = FakeTransport(answer = true)
         val job = launch { SshHeartbeat(transport, policy.heartbeat, 30_000L, policy.counters).run() }
         runCurrent()
-        assertEquals(listOf(96_000), transport.backstops)
-        advanceTimeBy(4 * 60_000L)
+        assertEquals(listOf(125_000), transport.backstops)
+        advanceTimeBy(5 * 60_000L)
         runCurrent()
         assertEquals(4, transport.sent)
         assertFalse(transport.dead)
-        assertEquals(126_000, transport.backstops.last())
+        assertEquals(155_000, transport.backstops.last())
         assertEquals(1L, policy.counters.snapshot()["heartbeatPromotions"])
         job.cancel()
     }
@@ -45,7 +45,8 @@ class SshHeartbeatTest {
         assertEquals(0, transport.sent)
         assertTrue(policy.counters.snapshot().getValue("sshKeepAlivesSkipped") > 0)
         assertEquals(null, policy.counters.snapshot()["heartbeatPromotions"])
-        advanceTimeBy(59_999L)
+        // Silence deadline 660s is planned onto the 65s grid: 30s of the 55s gap, then the remainder.
+        advanceTimeBy(89_999L)
         runCurrent()
         assertEquals(0, transport.sent)
         advanceTimeBy(1L)
@@ -59,7 +60,7 @@ class SshHeartbeatTest {
         val transport = FakeTransport(answer = false)
         val job = launch { SshHeartbeat(transport, policy.heartbeat, 30_000L, policy.counters).run() }
         runCurrent()
-        repeat(9) {
+        repeat(10) {
             advanceTimeBy(10_000L)
             transport.sendTraffic()
             runCurrent()
@@ -76,7 +77,7 @@ class SshHeartbeatTest {
         val transport = FakeTransport(answer = false)
         val job = launch { SshHeartbeat(transport, policy.heartbeat, 30_000L, policy.counters).run() }
         runCurrent()
-        advanceTimeBy(90_000L)
+        advanceTimeBy(100_000L)
         runCurrent()
         assertTrue(transport.dead)
         assertEquals(1, transport.sent)
@@ -94,7 +95,7 @@ class SshHeartbeatTest {
             transport.sendTraffic()
             runCurrent()
         }
-        assertEquals(10, transport.sent)
+        assertEquals(9, transport.sent)
         assertEquals(null, policy.counters.snapshot()["heartbeatPromotions"])
         job.cancel()
     }
@@ -104,15 +105,15 @@ class SshHeartbeatTest {
         val transport = FakeTransport(answer = true)
         val job = launch { SshHeartbeat(transport, policy.heartbeat, 30_000L, policy.counters).run() }
         runCurrent()
-        assertEquals(66_000, transport.backstops.last())
+        assertEquals(95_000, transport.backstops.last())
         advanceTimeBy(10_000L)
         policy.visible.value = false
         runCurrent()
-        assertEquals(96_000, transport.backstops.last())
+        assertEquals(125_000, transport.backstops.last())
         advanceTimeBy(10_000L)
         policy.profile.value = PowerProfile.REALTIME
         runCurrent()
-        assertEquals(66_000, transport.backstops.last())
+        assertEquals(95_000, transport.backstops.last())
         advanceTimeBy(10_000L)
         runCurrent()
         assertEquals(1, transport.sent)
@@ -140,7 +141,7 @@ class SshHeartbeatTest {
         val transport = FakeTransport(answer = false).apply { sendFailure = true }
         val job = launch { SshHeartbeat(transport, policy.heartbeat, 30_000L, policy.counters).run() }
         runCurrent()
-        advanceTimeBy(60_000L)
+        advanceTimeBy(70_000L)
         runCurrent()
         assertTrue(transport.dead)
         assertTrue(job.isCompleted)

@@ -75,7 +75,7 @@ internal class SshHeartbeat(
         private const val BackstopSlackMillis = 5_000L
 
         fun backstopIntervalMillis(intervalMillis: Long, configuredMillis: Long): Int =
-            (intervalMillis + HeartbeatCoordinator.AlignmentMillis +
+            (intervalMillis + HeartbeatCoordinator.MaximumAlignmentMillis +
                 configuredMillis.coerceIn(MinimumReplyTimeoutMillis, MaximumReplyTimeoutMillis) + BackstopSlackMillis)
                 .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }

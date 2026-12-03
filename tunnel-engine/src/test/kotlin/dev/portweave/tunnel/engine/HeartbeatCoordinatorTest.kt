@@ -3,7 +3,9 @@ package dev.portweave.tunnel.engine
 import dev.portweave.core.data.settings.PowerProfile
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -63,14 +65,44 @@ class HeartbeatCoordinatorTest {
         val policy = RuntimeWorkPolicy(heartbeatClock = { currentTime })
         val pending = async { policy.heartbeat.newConnection().awaitProbe(30_000L) }
         runCurrent()
-        advanceTimeBy(60_499L)
+        // Silence deadline is 70.5s; the background walk moves it at most 30s toward the 60s grid.
+        advanceTimeBy(89_999L)
         runCurrent()
         assertFalse(pending.isCompleted)
         advanceTimeBy(1L)
         runCurrent()
         assertTrue(pending.isCompleted)
-        assertEquals(71_000L, currentTime)
+        assertEquals(100_500L, currentTime)
+        assertTrue(currentTime - 70_500L <= HeartbeatCoordinator.MaximumAlignmentMillis)
         pending.await()
+    }
+
+    @Test fun connectionsWithDifferentPhasesConvergeOnTheSameBeatGrid() = runTest {
+        val policy = RuntimeWorkPolicy(heartbeatClock = { currentTime })
+        val beats = mutableListOf<Pair<Long, Int>>()
+        fun run(connection: HeartbeatCoordinator.Connection, id: Int) = launch {
+            repeat(6) {
+                val probe = connection.awaitProbe(30_000L)
+                connection.onSent()
+                connection.onReceived()
+                connection.onResult(probe, answered = true)
+                beats += currentTime to id
+            }
+        }
+        val first = run(policy.heartbeat.newConnection(), 0)
+        advanceTimeBy(7_000L)
+        val second = run(policy.heartbeat.newConnection(), 1)
+        advanceUntilIdle()
+        first.join()
+        second.join()
+
+        val firstBeats = beats.filter { it.second == 0 }.map { it.first }
+        val secondBeats = beats.filter { it.second == 1 }.map { it.first }
+        // The late starter begins off the 60s grid and has to walk onto it.
+        assertEquals(97_000L, secondBeats.first())
+        // After a few rounds both land on the same grid points, one radio window per round.
+        assertEquals(listOf(380_000L, 475_000L), firstBeats.takeLast(2))
+        assertEquals(listOf(380_000L, 475_000L), secondBeats.filter { it in 380_000L..475_000L })
     }
 
     @Test fun becomingVisibleRecomputesTheDeadlineWithoutSendingAnotherImmediateProbe() = runTest {
@@ -151,7 +183,11 @@ class HeartbeatCoordinatorTest {
         runCurrent()
         advanceTimeBy(59_000L)
         connection.onSent()
-        advanceTimeBy(1_000L)
+        // The 60s silence deadline is planned onto the 65s grid (60s interval + 5s padding).
+        advanceTimeBy(5_999L)
+        runCurrent()
+        assertFalse(pending.isCompleted)
+        advanceTimeBy(1L)
         runCurrent()
         assertTrue(pending.isCompleted)
         connection.onResult(pending.await(), false)
