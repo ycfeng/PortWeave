@@ -17,9 +17,10 @@ enum class ThemeMode {
 }
 
 /**
- * How hard background tunnels trade responsiveness for battery. [REALTIME] keeps configured keepalives and never
- * pauses retries while the screen is off; [BALANCED] adapts keepalives; [SAVER] also pauses retries sooner and lets
- * idle SSH tunnels drop their session until a client connects again.
+ * How hard background tunnels trade responsiveness for battery. [REALTIME] keeps configured keepalives, never parks
+ * an idle tunnel and never pauses retries while the screen is off; [BALANCED] adapts keepalives and parks idle
+ * tunnels so a silent background session stops waking the radio; [SAVER] also starts the keepalive ladder higher
+ * and pauses retries sooner.
  */
 enum class PowerProfile {
     REALTIME,

@@ -274,7 +274,7 @@ fun ConfigEditorScreen(
                         )
                     }
                 }
-                Text("后台无客户端连接 5 分钟后可断开远端，本地端口保持监听；首次连接需要恢复会话。跟随全局时仅省电档启用。")
+                Text("后台无客户端连接 5 分钟后可断开远端，本地端口保持监听；首次连接需要恢复会话。跟随全局时除实时档外都启用。")
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,

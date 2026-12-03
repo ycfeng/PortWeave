@@ -33,6 +33,7 @@ class HeartbeatCoordinator internal constructor(
         internal val level: Int,
         internal val sentAtMillis: Long,
         internal val quiet: Boolean,
+        internal val punctual: Boolean,
     )
 
     private val memories = object : LinkedHashMap<Long?, Memory>(8, 0.75f, true) {
@@ -98,8 +99,8 @@ class HeartbeatCoordinator internal constructor(
                             version = memory.version,
                             level = memory.level,
                             sentAtMillis = now,
-                            quiet = now - maxOf(receivedAtMillis, sentAtMillis, contextSinceMillis) >= interval &&
-                                now - deadline <= MaximumLearningDelayMillis,
+                            quiet = now - maxOf(receivedAtMillis, sentAtMillis, contextSinceMillis) >= interval,
+                            punctual = now - deadline <= MaximumLearningDelayMillis,
                         ).also { pending = it }
                     }
                 }
@@ -123,6 +124,9 @@ class HeartbeatCoordinator internal constructor(
             if (probe.version != memory.version || probe.level != memory.level) return
             // Several tunnels answering in one round count as one sample, rather than promoting each other.
             if (probe.sentAtMillis < memory.nextSampleAtMillis) return
+            // A late answer still proves the peer held the session for at least the interval plus the delay, so
+            // it is a valid promotion sample even when the device slept through the deadline.
+            if (!probe.punctual) policy.counters.increment("heartbeatLateSamples")
             memory.nextSampleAtMillis = probe.sentAtMillis + Ladder[memory.level]
             memory.successes += 1
             val promoteAfter = if (probe.context.profile == PowerProfile.SAVER) 2 else 4
@@ -133,6 +137,13 @@ class HeartbeatCoordinator internal constructor(
                 policy.counters.increment("heartbeatPromotions")
             }
         } else {
+            // A timeout only describes the path when the probe went out on schedule. After a device sleep the
+            // radio may still be waking up; capping the network for that would pin it to the shortest interval,
+            // which is exactly the behaviour this ladder exists to avoid.
+            if (!probe.punctual) {
+                policy.counters.increment("heartbeatLateTimeouts")
+                return
+            }
             // A slower failed probe from this network still constrains a promotion won by another connection.
             memory.ceiling = minOf(memory.ceiling, (probe.level - 1).coerceAtLeast(0))
             memory.level = minOf(memory.level, memory.ceiling)

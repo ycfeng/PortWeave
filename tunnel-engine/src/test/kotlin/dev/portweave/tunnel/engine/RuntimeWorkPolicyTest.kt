@@ -1,5 +1,7 @@
 package dev.portweave.tunnel.engine
 
+import dev.portweave.core.data.settings.PowerProfile
+import dev.portweave.core.model.StandbyPolicy
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -169,6 +171,20 @@ class RuntimeWorkPolicyTest {
         policy.deviceIdle.value = false
         runCurrent()
         assertEquals(true, done)
+    }
+
+    @Test fun balancedProfileParksIdleTunnelsUnlessTheUserPinsThem() {
+        val policy = RuntimeWorkPolicy()
+        assertEquals(true, policy.allowsStandby(StandbyPolicy.FOLLOW_GLOBAL))
+        policy.visible.value = true
+        assertEquals(false, policy.allowsStandby(StandbyPolicy.IDLE_STANDBY))
+        policy.visible.value = false
+        policy.profile.value = PowerProfile.REALTIME
+        assertEquals(false, policy.allowsStandby(StandbyPolicy.FOLLOW_GLOBAL))
+        assertEquals(true, policy.allowsStandby(StandbyPolicy.IDLE_STANDBY))
+        policy.profile.value = PowerProfile.SAVER
+        assertEquals(true, policy.allowsStandby(StandbyPolicy.FOLLOW_GLOBAL))
+        assertEquals(false, policy.allowsStandby(StandbyPolicy.KEEP_CONNECTED))
     }
 
     @Test fun intervalsDependOnVisibilityScreenAndConnections() {

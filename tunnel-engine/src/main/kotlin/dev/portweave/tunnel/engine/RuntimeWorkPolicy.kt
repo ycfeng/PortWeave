@@ -53,11 +53,16 @@ class RuntimeWorkPolicy(
     /** Keepalive cadence shared by every tunnel in the process. */
     val heartbeat = HeartbeatCoordinator(this, heartbeatClock)
 
-    /** Under [PowerProfile.SAVER], how long an SSH tunnel must sit idle in the background before parking its session. */
+    /** How long an idle background tunnel waits before parking, for the profiles that allow standby. */
     @Volatile var standbyAfterIdleMillis: Long = 5 * 60_000L
 
+    /**
+     * Whether an idle tunnel may park its session until a client connects. [FOLLOW_GLOBAL] parks under every
+     * profile except [PowerProfile.REALTIME], so the default (balanced) profile keeps a silent idle tunnel from
+     * waking the radio all night; users who need an always-open session pick 实时 or 保持会话.
+     */
     fun allowsStandby(setting: dev.portweave.core.model.StandbyPolicy): Boolean = !visible.value && when (setting) {
-        dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL -> profile.value == PowerProfile.SAVER
+        dev.portweave.core.model.StandbyPolicy.FOLLOW_GLOBAL -> profile.value != PowerProfile.REALTIME
         dev.portweave.core.model.StandbyPolicy.IDLE_STANDBY -> true
         dev.portweave.core.model.StandbyPolicy.KEEP_CONNECTED -> false
     }

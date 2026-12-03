@@ -177,6 +177,22 @@ class HeartbeatCoordinatorTest {
         assertEquals(90_000L, policy.heartbeat.intervalMillis(30_000L))
     }
 
+    @Test fun anAnsweredProbeAfterADeviceSleepStillPromotes() = runTest {
+        var suspendedFor = 0L
+        val policy = RuntimeWorkPolicy(heartbeatClock = { currentTime + suspendedFor })
+        val connection = policy.heartbeat.newConnection()
+        repeat(3) { answer(connection) }
+        val pending = async { connection.awaitProbe(30_000L) }
+        runCurrent()
+        suspendedFor = 90_000L
+        advanceTimeBy(60_000L)
+        runCurrent()
+        connection.onResult(pending.await(), answered = true)
+        assertEquals(1L, policy.counters.snapshot()["heartbeatLateSamples"])
+        assertEquals(90_000L, policy.heartbeat.intervalMillis(30_000L))
+        assertEquals(null, policy.counters.snapshot()["heartbeatDemotions"])
+    }
+
     private suspend fun answer(connection: HeartbeatCoordinator.Connection) {
         val probe = connection.awaitProbe(30_000L)
         connection.onSent()
